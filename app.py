@@ -18,6 +18,7 @@ a later panel can pick up their consoles again.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import queue
@@ -25,6 +26,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -825,6 +827,150 @@ def population() -> dict:
     return {}
 
 
+# --- network: who the realm is open to -------------------------------------
+#
+# The servers themselves usually listen on every interface already. What keeps
+# a realm "this PC only" is the address the realm list hands out (127.0.0.1)
+# and the firewall. So the toggle rewrites that address through the profile's
+# own SQL, and runs the profile's firewall commands — the panel never touches
+# the firewall by itself, because doing so needs root and this panel is not.
+
+NET = CFG.get("network", {})
+# Substituted into SQL, so it must be an IP literal or a hostname, nothing else.
+ADDRESS_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
+
+
+def detect_lan() -> tuple[str, str]:
+    """This machine's LAN address and network, from the default route.
+
+    Connecting a UDP socket sends nothing; it only makes the kernel pick the
+    source address it would use for the outside world.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))          # TEST-NET-1: never routed
+            ip = s.getsockname()[0]
+    except OSError:
+        return "", ""
+    if ip.startswith("127."):
+        return "", ""
+    subnet = ""
+    if not WINDOWS and shutil.which("ip"):
+        try:
+            out = subprocess.run(["ip", "-o", "-4", "addr", "show"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+/\d+)", out):
+                iface = ipaddress.ip_interface(m.group(1))
+                if str(iface.ip) == ip:
+                    subnet = str(iface.network)
+                    break
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return ip, subnet
+
+
+def lan_address() -> tuple[str, str]:
+    override = str(NET.get("lan_address", "")).strip()
+    ip, subnet = detect_lan()
+    return (override or ip), subnet
+
+
+def run_hook(key: str, **values: str) -> tuple[int | None, str]:
+    """Run one of [network]'s firewall commands; None when it is not set.
+
+    The command is an argv list from the config. Values are substituted per
+    argument and never through a shell.
+    """
+    argv = NET.get(key)
+    if not argv:
+        return None, ""
+    argv = [str(a).format(**values) for a in argv]
+    try:
+        out = subprocess.run([resolve_exe(argv[0]), *argv[1:]],
+                             capture_output=True, text=True, timeout=120,
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, str(exc)
+    text = (out.stdout + out.stderr).strip()
+    return out.returncode, text[-500:]
+
+
+def network_state() -> dict:
+    if not NET.get("enabled", False):
+        return {"enabled": False}
+    local = str(NET.get("local_address", "127.0.0.1"))
+    lan, subnet = lan_address()
+    state = {"enabled": True, "local_address": local, "lan_address": lan,
+             "lan_subnet": subnet, "ports": NET.get("ports", [])}
+
+    res = run_query(NET.get("address_query", ""))
+    if res.get("offline"):
+        state["offline"] = True
+    elif res.get("error"):
+        state["error"] = res["error"]
+    elif res.get("rows"):
+        current = res["rows"][0][0]
+        state["address"] = current
+        state["mode"] = ("local" if current == local
+                         else "lan" if lan and current == lan else "other")
+
+    # Exit 0 open, 3 closed; anything else (sudo refusing, helper missing) is
+    # unknown rather than "closed", which would be a guess.
+    code, _ = run_hook("firewall_status")
+    state["firewall"] = ({0: "open", 3: "closed"}.get(code, "unknown")
+                         if code is not None else "unmanaged")
+    if state["firewall"] in ("unknown", "unmanaged") and NET.get("firewall_hint"):
+        try:
+            state["firewall_hint"] = str(NET["firewall_hint"]).format(
+                subnet=subnet or "<your LAN>/24",
+                ports=",".join(str(p) for p in NET.get("ports", [])))
+        except (KeyError, IndexError, ValueError):
+            state["firewall_hint"] = str(NET["firewall_hint"])
+    return state
+
+
+def set_network(mode: str) -> dict:
+    """Open the realm to the LAN, or close it to this PC only.
+
+    Opening: firewall first, so the address is never handed out while the
+    ports are still shut. Closing: address first, so nobody new is sent here,
+    then the firewall.
+    """
+    if not NET.get("enabled", False):
+        return {"error": "network toggle disabled"}
+    if mode not in ("local", "lan"):
+        return {"error": "mode must be local or lan"}
+    lan, subnet = lan_address()
+    if mode == "lan" and not lan:
+        return {"error": "no LAN address found — set [network].lan_address"}
+    address = lan if mode == "lan" else str(NET.get("local_address", "127.0.0.1"))
+    if not ADDRESS_RX.match(address):
+        return {"error": f"refusing odd address {address!r}"}
+
+    values = {"address": address, "subnet": subnet}
+    notes = []
+    if mode == "lan":
+        code, out = run_hook("firewall_open", **values)
+        if code not in (None, 0):
+            hint = network_state().get("firewall_hint", "")
+            return {"error": f"firewall not opened, realm left as it was: "
+                             f"{out or f'exit {code}'}"
+                             + (f" — set the helper up with: {hint}" if hint else "")}
+
+    sql = str(NET.get("address_update", "")).replace("{address}", address)
+    res = run_query(sql)
+    if res.get("offline"):
+        return {"error": "the database is not running — start it first"}
+    if res.get("error"):
+        return {"error": res["error"]}
+
+    if mode == "local":
+        code, out = run_hook("firewall_close", **values)
+        if code not in (None, 0):
+            notes.append(f"firewall not closed: {out or f'exit {code}'}")
+    return {"ok": True, "address": address, "notes": notes}
+
+
 # --- branding --------------------------------------------------------------
 
 BRAND = CFG.get("branding", {})
@@ -1045,6 +1191,9 @@ class Handler(BaseHTTPRequestHandler):
             res = read_config(qs.get("name", [""])[0])
             return self._json(res, 200 if "error" not in res else 400)
 
+        if path == "/api/network":
+            return self._json(network_state())
+
         if path == "/api/stream":
             name = qs.get("server", [""])[0]
             if name not in SERVERS:
@@ -1077,6 +1226,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:                                  # noqa: N802
         url = urlparse(self.path)
+        # A page on another site can make the browser POST here, but only as a
+        # "simple" request: a form or text/plain body. Insisting on JSON forces
+        # a CORS preflight, which this server never answers, so only the
+        # panel's own page gets through. Matters most for the firewall toggle.
+        ctype = self.headers.get("Content-Type", "").split(";")[0].strip()
+        if ctype != "application/json":
+            return self._json({"error": "expected application/json"}, 415)
         length = int(self.headers.get("Content-Length", 0) or 0)
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -1107,6 +1263,10 @@ class Handler(BaseHTTPRequestHandler):
                 srv.retries = 0
                 ok, msg = srv.start()
             return self._json({"ok": ok, "message": msg})
+
+        if path == "/api/network":
+            res = set_network(str(body.get("mode", "")))
+            return self._json(res, 200 if "error" not in res else 400)
 
         if path == "/api/config-save":
             res = write_config(body.get("name", ""), body.get("content", ""),
@@ -1234,6 +1394,19 @@ def preflight() -> list[str]:
     if DB.get("enabled") and DB.get("password") and not DB.get("defaults_file"):
         warn.append("[database].password sits in this config file; a "
                     "--defaults-file with 0600 permissions is safer")
+    if NET.get("enabled"):
+        if not DB.get("enabled"):
+            warn.append("[network] needs [database] enabled: it reads and sets "
+                        "the realm address with SQL")
+        for key in ("address_query", "address_update"):
+            if not str(NET.get(key, "")).strip():
+                warn.append(f"[network].{key} is not set")
+        if "{address}" not in str(NET.get("address_update", "{address}")):
+            warn.append("[network].address_update has no {address} placeholder")
+        for key in ("firewall_open", "firewall_close", "firewall_status"):
+            argv = NET.get(key)
+            if argv and not isinstance(argv, list):
+                warn.append(f"[network].{key} must be a list (an argv)")
     for key in ASSET_KEYS:
         if BRAND.get(key) and not (asset_path(key) or Path()).is_file():
             warn.append(f"branding.{key} not found: {BRAND[key]}")

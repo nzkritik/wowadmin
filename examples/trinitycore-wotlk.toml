@@ -122,3 +122,26 @@ backup  = true
 "authserver.conf"  = "${root}/etc/authserver.conf"
 # "playerbots.conf"  = "${root}/etc/modules/playerbots.conf"
 "wowadmin.toml"    = "${config_dir}/wowadmin.toml"
+
+# --- network ----------------------------------------------------------------
+# The Network card: "This PC only" / "Open to LAN". The servers already listen
+# on every interface; what decides who can log in is the address the realm
+# list hands out, and the firewall. Untested on this core: the auth server may
+# need a restart to hand out a new address.
+# firewall_* are argv lists, run without a shell. firewall_status must exit 0
+# when the ports are open to the LAN and 3 when closed; anything else shows as
+# unknown. On Linux with UFW, tools/install-firewall-helper.sh installs a
+# root-owned helper and a sudo rule for exactly this (see README, "Network").
+[network]
+enabled        = false
+address_query  = "SELECT address FROM auth.realmlist WHERE id = 1"
+address_update = "UPDATE auth.realmlist SET address = '{address}' WHERE id = 1"
+local_address  = "127.0.0.1"
+# lan_address  = "192.168.1.20"     # default: this PC's address on the default route
+ports          = [3724, 8085]
+# firewall_open   = ["sudo", "-n", "/usr/local/sbin/wowadmin-firewall", "open"]
+# firewall_close  = ["sudo", "-n", "/usr/local/sbin/wowadmin-firewall", "close"]
+# firewall_status = ["/usr/local/sbin/wowadmin-firewall", "status"]
+# Shown while the firewall is not managed or its state is unknown. {subnet}
+# and {ports} are filled in.
+firewall_hint  = "sudo tools/install-firewall-helper.sh --ports {ports}"

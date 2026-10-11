@@ -1,0 +1,74 @@
+#!/bin/sh
+# wowadmin-firewall — open or close a realm's ports to the local network (UFW).
+#
+# Installed root-owned as /usr/local/sbin/wowadmin-firewall by
+# install-firewall-helper.sh, which fills in the ports below. It takes nothing
+# from its caller but the action word: the ports are fixed at install time and
+# the LAN is read from the routing table, so the sudo rule that lets the panel
+# run it cannot be talked into opening anything else.
+#
+#   wowadmin-firewall open     allow the LAN to reach the ports (needs root)
+#   wowadmin-firewall close    remove that rule again (needs root)
+#   wowadmin-firewall status   exit 0 open, 3 closed (no root needed)
+set -eu
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+PORTS="@PORTS@"
+COMMENT="wowadmin realm"
+
+lan_subnet() {
+    # The on-link network of the interface carrying the default route,
+    # e.g. 192.168.4.0/22. Empty when there is no default route.
+    dev=$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    [ -n "$dev" ] || return 0
+    ip -4 route show dev "$dev" proto kernel scope link | awk '{ print $1; exit }'
+}
+
+ufw_active() {
+    grep -q '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null
+}
+
+our_rule_numbers() {
+    # Rule numbers carrying our comment, highest first, so deleting one never
+    # renumbers the ones still to go.
+    ufw status numbered | sed -n "s/^\[ *\([0-9][0-9]*\)\].*# $COMMENT\$/\1/p" | sort -rn
+}
+
+close_rules() {
+    for n in $(our_rule_numbers); do
+        ufw --force delete "$n" >/dev/null
+    done
+}
+
+case "${1:-}" in
+status)
+    # UFW off blocks nothing, so the ports are as open as they will get.
+    ufw_active || exit 0
+    subnet=$(lan_subnet)
+    [ -n "$subnet" ] || exit 3
+    # user.rules is world-readable, so status works without sudo.
+    if grep -qF "### tuple ### allow tcp $PORTS 0.0.0.0/0 any $subnet in" /etc/ufw/user.rules; then
+        exit 0
+    fi
+    exit 3
+    ;;
+open)
+    [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 2; }
+    subnet=$(lan_subnet)
+    [ -n "$subnet" ] || { echo "no default route: cannot tell which network is the LAN" >&2; exit 2; }
+    # Drop a rule for an old network first (DHCP moved us), then add ours.
+    close_rules
+    ufw allow from "$subnet" to any port "$PORTS" proto tcp comment "$COMMENT" >/dev/null
+    echo "ports $PORTS open to $subnet"
+    ;;
+close)
+    [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 2; }
+    close_rules
+    echo "ports $PORTS closed to the LAN"
+    ;;
+*)
+    echo "usage: wowadmin-firewall open|close|status" >&2
+    exit 2
+    ;;
+esac

@@ -50,6 +50,9 @@ untested starting points and are clearly labelled as such.
   from your own terminal. They show up with their uptime, their console still
   streams, and they can be shut down through it rather than by signal
   (optional, needs `psutil`).
+- **A "This PC only" / "Open to LAN" switch** that changes the address the
+  realm list hands out and, with an optional root helper, opens or closes the
+  firewall to match. See [Network](#network-this-pc-only-or-open-to-lan).
 - **Your branding**: title, logo, header banner, favicon and the whole colour
   palette, so two realms never get mistaken for each other.
 - **A terminal mode** for servers you reach over SSH: the same realm in a
@@ -260,6 +263,7 @@ disappear by themselves — see [Realms without bots](#realms-without-bots).
 | `[database]` | Client, credentials, the online count, the roster filters |
 | `[servers.*]` | One section per managed process, in start order |
 | `[configs]` | Which files the editor may open |
+| `[network]` | The "This PC only" / "Open to LAN" switch |
 
 ### Variables
 
@@ -357,6 +361,60 @@ realm from the same checkout:
 Set a different `[branding.theme].accent` for each and you will never type a
 command into the wrong one.
 
+## Network: this PC only, or open to LAN
+
+Most cores' servers already listen on every interface. What really decides
+whether other PCs on your network can play is:
+
+1. **the address the realm list hands out.** A client is told where the world
+   server is from the auth database's `realmlist` table. With `127.0.0.1`
+   there, a LAN client is told to connect to itself;
+2. **the firewall**, which must let the LAN reach the auth and world ports.
+
+The Network card switches both. **This PC only** sets the realm address to
+`local_address` (normally `127.0.0.1`). **Open to LAN** sets it to this PC's
+address on the default route (override with `lan_address`). The card shows
+both addresses, the firewall state, and a warning when the stored address is
+neither (a DHCP lease that moved, say). CMaNGOS re-reads `realmlist` every
+`RealmsStateUpdateDelay` seconds, so no restart is needed. Other cores may
+need the auth server restarted.
+
+The SQL is yours, as everywhere else: `address_query` reads the address and
+`address_update` writes it, with `{address}` substituted. The panel only
+accepts an IP literal or a hostname there.
+
+**The firewall needs root, and the panel never has it.** It runs whatever
+`firewall_open`, `firewall_close` and `firewall_status` commands you list
+(argv lists, no shell). `firewall_status` must exit 0 when the ports are open
+to the LAN and 3 when they are closed. Without them, the card shows
+`firewall_hint` so you can open the ports once yourself.
+
+On Linux with UFW, `tools/` has a ready-made helper:
+
+```bash
+sudo tools/install-firewall-helper.sh --ports 3724,8085           # once
+sudo tools/install-firewall-helper.sh --remove                    # undo
+```
+
+It installs `/usr/local/sbin/wowadmin-firewall`, root-owned, with the ports
+written in. It also installs a sudo rule that lets your user run that helper's
+`open` and `close` actions without a password. The helper takes no other
+input: it reads the LAN from the routing table and only ever adds or removes
+one `allow from <LAN> to any port <ports> proto tcp` rule, tagged with the
+comment `wowadmin realm`. `status` reads the world-readable
+`/etc/ufw/user.rules` and needs no root. The profile then uses:
+
+```toml
+firewall_open   = ["sudo", "-n", "/usr/local/sbin/wowadmin-firewall", "open"]
+firewall_close  = ["sudo", "-n", "/usr/local/sbin/wowadmin-firewall", "close"]
+firewall_status = ["/usr/local/sbin/wowadmin-firewall", "status"]
+```
+
+Opening runs the firewall first and only then hands out the LAN address.
+Closing does it the other way round, so clients are never sent somewhere they
+cannot reach. On Windows, point the three commands at your own `netsh
+advfirewall` script; this is untested.
+
 ## Security
 
 **The panel has no authentication.** Anyone who can reach it can start and
@@ -370,7 +428,16 @@ To use it from another machine, tunnel rather than expose it:
 ssh -N -L 8090:127.0.0.1:8090 you@your-server
 ```
 
-Two things the panel does do carefully: the browser never sends a filesystem
+Every POST must be `application/json`. A page on another site can make your
+browser send a form or plain-text POST to `127.0.0.1`. A JSON body needs a
+CORS preflight, which the panel never answers, so only its own page gets
+through.
+
+The firewall helper's sudo rule means anything running as your user can open
+the listed ports to your LAN, and close them. It cannot open other ports or
+other networks.
+
+Two more things the panel does carefully: the browser never sends a filesystem
 path (it sends a *name*, which the server looks up in your config, so there is
 nothing to traverse), and a database password is passed to the client through
 `MYSQL_PWD` rather than on the command line where any user on the box could

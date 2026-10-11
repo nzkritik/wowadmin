@@ -235,6 +235,22 @@ def run(tmp: Path, bots: bool) -> None:
         code, _ = get("/static/../app.py")
         check("static traversal refused", code == 404)
 
+        # --- network toggle (off in this config) and the POST guard --------
+        code, n = get("/api/network")
+        check("network card off without [network]",
+              code == 200 and n == {"enabled": False}, str(n))
+        code, r = post("/api/network", {"mode": "lan"})
+        check("network switch refused when off", code == 400, str(r))
+        req = urllib.request.Request(
+            BASE + "/api/command", data=b'{"command": "hello"}',
+            headers={"Content-Type": "text/plain"}, method="POST")
+        try:
+            urllib.request.urlopen(req, timeout=10)
+            code = 200
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+        check("non-JSON POST refused (cross-site guard)", code == 415)
+
         # --- graceful stop --------------------------------------------------
         code, r = post("/api/stop", {"server": "world"})
         check("stop accepted", code == 200 and r.get("ok"), str(r))

@@ -136,6 +136,24 @@
   .dirty { color:var(--warn); font-size:12px; }
   .saved { color:var(--ok); font-size:12px; }
   .failed { color:var(--bad); font-size:12px; }
+
+  /* --- network toggle: two halves of one switch --- */
+  .seg { display:flex; border:1px solid var(--line); border-radius:7px; overflow:hidden; }
+  .seg button { flex:1; border:0; border-radius:0; padding:7px 6px; background:var(--panel2); }
+  .seg button + button { border-left:1px solid var(--line); }
+  .seg button.on { background:var(--accent); color:#1a1408; font-weight:600; }
+  .seg button.on:hover:not(:disabled) { color:#1a1408; }
+  /* the selected half is disabled (nothing to do) but must read as chosen */
+  .seg button.on:disabled { opacity:1; cursor:default; }
+  .netinfo { margin-top:9px; font-size:12px; color:var(--dim); line-height:1.6; }
+  .netinfo b { color:var(--fg); font-weight:500; font-family:var(--mono); font-size:11.5px; }
+  .netinfo .warn { color:var(--warn); }
+  .netinfo .bad { color:var(--bad); }
+  .netinfo .good { color:var(--ok); }
+  .netinfo code { display:block; margin-top:4px; padding:5px 7px; background:#0e0f15;
+                  border:1px solid var(--line); border-radius:5px; color:var(--fg);
+                  font-family:var(--mono); font-size:11px; white-space:pre-wrap;
+                  word-break:break-all; user-select:all; }
 </style>
 </head>
 <body>
@@ -154,6 +172,16 @@
     <div class="card" style="margin-bottom:12px">
       <h2>Servers</h2>
       <div id="servers"></div>
+    </div>
+    <div class="card" id="netCard" style="margin-bottom:12px" hidden>
+      <h2>Network</h2>
+      <div class="body">
+        <div class="seg" id="netSeg">
+          <button data-mode="local" title="Only this PC can log in">This PC only</button>
+          <button data-mode="lan" title="Other PCs on your network can log in">Open to LAN</button>
+        </div>
+        <div class="netinfo" id="netInfo">—</div>
+      </div>
     </div>
     <div class="card">
       <h2>Database</h2>
@@ -585,6 +613,59 @@ window.addEventListener('beforeunload', e => {
   // Consoles are the landing view; configs load on demand.
 })();
 
+/* ---------------- network toggle ---------------- */
+let netBusy = false, netMsg = '';
+
+function renderNet(n) {
+  const card = $('#netCard');
+  if (!n.enabled) { card.hidden = true; return; }
+  card.hidden = false;
+  document.querySelectorAll('#netSeg button').forEach(b => {
+    b.classList.toggle('on', b.dataset.mode === n.mode);
+    b.disabled = netBusy || !!n.offline || !!n.error || b.dataset.mode === n.mode;
+  });
+  const lines = [];
+  if (n.offline) lines.push('<span class="warn">Start the database to change this.</span>');
+  else if (n.error) lines.push(`<span class="bad">${esc(n.error)}</span>`);
+  else lines.push(`Realm address: <b>${esc(n.address || '?')}</b>`);
+  if (n.lan_address)
+    lines.push(`This PC on the LAN: <b>${esc(n.lan_address)}</b>${n.lan_subnet ? ` (${esc(n.lan_subnet)})` : ''}`);
+  if (n.mode === 'other')
+    lines.push(`<span class="warn">The realm points at ${esc(n.address)}, which is not this PC's LAN address now (it may have changed). Choose a setting to fix it.</span>`);
+  const fw = {open: '<span class="good">open to the LAN</span>',
+              closed: 'closed', unknown: '<span class="warn">unknown</span>',
+              unmanaged: 'not managed by the panel'}[n.firewall] || n.firewall;
+  lines.push(`Firewall: ${fw}`);
+  if (n.mode === 'lan' && n.firewall === 'closed')
+    lines.push('<span class="bad">The ports are closed, so other PCs cannot connect.</span>');
+  if (n.mode === 'local' && n.firewall === 'open')
+    lines.push('<span class="warn">The ports are still open to the LAN.</span>');
+  if (n.firewall_hint)
+    lines.push(`Firewall setup, once:<code>${esc(n.firewall_hint)}</code>`);
+  if (netMsg) lines.push(netMsg);
+  $('#netInfo').innerHTML = lines.join('<br>');
+}
+
+async function loadNet() {
+  try { renderNet(await fetch('/api/network').then(r => r.json())); }
+  catch { /* panel restarting */ }
+}
+
+$('#netSeg').onclick = async e => {
+  const b = e.target.closest('button');
+  if (!b || b.disabled) return;
+  netBusy = true; netMsg = '';
+  document.querySelectorAll('#netSeg button').forEach(x => x.disabled = true);
+  $('#netInfo').insertAdjacentHTML('beforeend', '<br><span class="muted">Switching…</span>');
+  const r = await post('/api/network', {mode: b.dataset.mode});
+  netBusy = false;
+  netMsg = r.error ? `<span class="bad">${esc(r.error)}</span>`
+         : `<span class="good">Done — the realm list updates within about 20 s.</span>` +
+           (r.notes || []).map(t => `<br><span class="warn">${esc(t)}</span>`).join('');
+  await loadNet();
+  setTimeout(() => { netMsg = ''; loadNet(); }, 15000);
+};
+
 /* Poll rates come from the config, so they are set up after the first
    successful response rather than guessed at load time. */
 function startTimers(st) {
@@ -593,6 +674,9 @@ function startTimers(st) {
   setInterval(poll, Math.max(0.5, st.poll_interval || 3) * 1000);
   setInterval(() => { if ($('#filter').value) loadDb(); },
               Math.max(1, st.db_interval || 15) * 1000);
+  loadNet();
+  setInterval(() => { if (!netBusy) loadNet(); },
+              Math.max(5, st.db_interval || 15) * 1000);
 }
 
 /* Keep retrying the first poll: until it lands there are no timers, and a
