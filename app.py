@@ -99,6 +99,10 @@ class Managed:
         self.name = name
         self.spec = spec
         self.display = spec.get("display_name", name)
+        # A page the server serves (a realm website). {host} is filled in by
+        # the browser, so the link works from this PC and from the LAN alike.
+        url = str(spec.get("url", ""))
+        self.url = url if re.match(r"https?://", url) else ""
         self.wants_console = bool(spec.get("console", False))
         # manage = false: a database run as a system service, say. The panel
         # reports on it and the roster still works, but it never starts or
@@ -626,6 +630,7 @@ class Managed:
         return {
             "name": self.name,
             "display": self.display,
+            "url": self.url,
             "state": self.state if running or self.state == "stopping" else "stopped",
             "running": running,
             "adopted": running and not owned,
@@ -1355,6 +1360,8 @@ def preflight() -> list[str]:
             warn.append(f"{srv.name}: no executable configured")
         elif not os.path.isfile(srv.exe):
             warn.append(f"{srv.name}: executable not found: {srv.exe}")
+        if srv.spec.get("url") and not srv.url:
+            warn.append(f"{srv.name}: url must start with http:// or https://")
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         probe = STATE_DIR / ".writable"

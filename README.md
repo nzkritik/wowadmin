@@ -292,6 +292,7 @@ stop bottom to top.
 | `console` | It reads commands on stdin — gives it a command bar |
 | `stop_console_command` | The graceful stop, `{delay}` is your warning time |
 | `stop_command` | An external stop (e.g. `mysqladmin shutdown`) |
+| `url` | A page it serves, e.g. `"http://{host}:8090/"` — an *Open* link while it runs |
 
 With none of the stop options, a server gets SIGTERM and then, after
 `shutdown_timeout`, SIGKILL.
@@ -378,6 +379,9 @@ both addresses, the firewall state, and a warning when the stored address is
 neither (a DHCP lease that moved, say). CMaNGOS re-reads `realmlist` every
 `RealmsStateUpdateDelay` seconds, so no restart is needed. Other cores may
 need the auth server restarted.
+
+While the realm is open to the LAN, the card also lists each server's `url`
+at the LAN address, ready to hand to other players.
 
 The SQL is yours, as everywhere else: `address_query` reads the address and
 `address_update` writes it, with `{address}` substituted. The panel only
