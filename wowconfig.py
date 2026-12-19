@@ -45,6 +45,10 @@ def config_candidates(explicit: str | None) -> list[Path]:
     if env:
         out.append(Path(env).expanduser())
     out.append(Path.cwd() / "wowadmin.toml")
+    if getattr(sys, "frozen", False):
+        # A compiled wowadmin (PyInstaller): BASE is its unpacked internals,
+        # so look next to the executable, where a release puts the config.
+        out.append(Path(sys.executable).resolve().parent / "wowadmin.toml")
     out.append(BASE / "wowadmin.toml")
     xdg = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
     out.append(Path(xdg).expanduser() / "wowadmin" / "wowadmin.toml")
