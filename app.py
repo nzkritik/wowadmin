@@ -115,6 +115,19 @@ def holder_command() -> list[str]:
     return [sys.executable, str(BASE / "app.py"), "--hold"]
 
 
+def _is_script(path: str) -> bool:
+    """True for a file that starts with #! (or a .py/.sh/.bat/.cmd/.ps1 name)."""
+    if not path:
+        return False
+    if path.lower().endswith((".py", ".pyw", ".sh", ".bat", ".cmd", ".ps1")):
+        return True
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(2) == b"#!"
+    except OSError:
+        return True             # can't tell: keep the old, wider match
+
+
 class Managed:
     """One supervised process: its output ring buffer and its subscribers."""
 
@@ -146,6 +159,10 @@ class Managed:
         # (a wrapper script, a shell that backgrounds the real binary) needs to
         # name the process that actually runs.
         self.match_exe = resolve_exe(spec.get("match_executable", "")) or self.exe
+        # Only a script runs as its interpreter with its own path among the
+        # arguments. For a real binary an argument match is some other program
+        # looking at it (ldd, file, a debugger), never the server itself.
+        self.match_is_script = _is_script(self.match_exe)
         self.cwd = (os.path.expanduser(spec.get("working_dir", ""))
                     or os.path.dirname(self.exe))
         self.proc: subprocess.Popen | None = None
@@ -218,7 +235,7 @@ class Managed:
             try:
                 pexe = p.info.get("exe")
                 hit = bool(pexe) and os.path.realpath(pexe) == exe
-                if not hit:
+                if not hit and self.match_is_script:
                     # A script's exe is its interpreter, so also accept the
                     # path appearing among the arguments.
                     args = p.info.get("cmdline") or []
