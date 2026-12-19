@@ -226,6 +226,10 @@ class Managed:
                               for a in args[1:] if os.path.isabs(a))
                 if not hit:
                     continue
+                # A Windows console holder names the server in its own
+                # command line (`--hold ... -- <server>`): it is not the server.
+                if "--hold" in (p.info.get("cmdline") or []):
+                    continue
                 candidates.append(p.info["pid"])
                 if want_cwd:
                     try:
