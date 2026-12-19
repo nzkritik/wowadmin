@@ -45,18 +45,30 @@ from urllib.parse import urlparse, parse_qs
 
 from wowconfig import (BASE, WINDOWS, find_config, is_executable,
                        load_config, port_open, resolve_exe)
+import wowhold
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 LOOPBACK = {"127.0.0.1", "::1", "localhost", "127.0.1.1"}
 
 # Keeping a spawned server out of the panel's own process group means Ctrl-C
 # in the terminal that started the panel does not also interrupt the realm.
+# On Windows the panel never spawns a server directly: it spawns a holder
+# (wowhold.py), which spawns the server. CREATE_NO_WINDOW gives the holder a
+# hidden console of its own, which the server inherits; sharing it is what lets
+# the holder send the server Ctrl+Break.
 if WINDOWS:
     SPAWN_KWARGS = {"creationflags": (subprocess.CREATE_NEW_PROCESS_GROUP
                                       | subprocess.CREATE_NO_WINDOW)}
 else:
     SPAWN_KWARGS = {"start_new_session": True}
 
+
+# `app.py --hold ...` is the Windows console holder (wowhold.py), not a panel.
+# It is dispatched here, before the panel parses arguments or reads a config,
+# so a frozen wowadmin.exe can start copies of itself as holders.
+if __name__ == "__main__" and sys.argv[1:2] == ["--hold"]:
+    import wowhold
+    raise SystemExit(wowhold.main(sys.argv[2:]))
 
 ARGS = argparse.ArgumentParser(description="WoW emulator realm control panel")
 ARGS.add_argument("--config", "-c", help="path to wowadmin.toml")
@@ -90,6 +102,17 @@ def state_dir() -> Path:
 
 
 STATE_DIR = state_dir()
+
+
+def holder_command() -> list[str]:
+    """How to start a Windows console holder: this program with --hold.
+
+    Frozen (PyInstaller, Nuitka) sys.executable is wowadmin.exe itself; from
+    source it is the interpreter, and app.py has to be named.
+    """
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        return [sys.executable, "--hold"]
+    return [sys.executable, str(BASE / "app.py"), "--hold"]
 
 
 class Managed:
@@ -200,7 +223,7 @@ class Managed:
                     # path appearing among the arguments.
                     args = p.info.get("cmdline") or []
                     hit = any(os.path.realpath(a) == exe
-                              for a in args[1:] if a.startswith("/"))
+                              for a in args[1:] if os.path.isabs(a))
                 if not hit:
                     continue
                 candidates.append(p.info["pid"])
@@ -219,11 +242,21 @@ class Managed:
         if self.owns_process():
             self.adopted_pid = None
             return
+        held = None
+        if WINDOWS:
+            # A server some earlier panel started through a holder: the
+            # holder knows its PID, and answering at all means it is alive.
+            reply = self.hold("ping", timeout=2.0)
+            if reply and reply[0] == "ok":
+                held = int(reply[1])
         if self.adopted_pid is not None:
-            if psutil is not None and psutil.pid_exists(self.adopted_pid):
+            if held == self.adopted_pid:
+                return
+            if (held is None and psutil is not None
+                    and psutil.pid_exists(self.adopted_pid)):
                 return
             self.adopted_pid = None
-        found = self._scan_external()
+        found = held or self._scan_external()
         if found:
             newly = self.adopted_pid != found
             self.adopted_pid = found
@@ -355,9 +388,14 @@ class Managed:
         self.generation += 1
         generation = self.generation
         self.emit(f"*** starting {self.display} ***")
+        argv = [exe, *self.spec.get("args", [])]
+        if WINDOWS:
+            argv = [*holder_command(), "--state-dir", str(STATE_DIR),
+                    "--name", self.name, "--cwd", cwd,
+                    *(["--console"] if self.wants_console else []), "--", *argv]
         try:
             self.proc = subprocess.Popen(
-                [exe, *self.spec.get("args", [])],
+                argv,
                 cwd=cwd,
                 env=env,
                 stdin=stdin_fd,
@@ -381,6 +419,14 @@ class Managed:
                 os.close(stdin_fd)
 
         self.started_at = time.time()
+        if WINDOWS:
+            # The holder needs a moment to start and open its pipe; until it
+            # answers, console commands and a polite stop would find nobody.
+            deadline = time.time() + 15
+            while time.time() < deadline and self.proc.poll() is None:
+                if self.hold("ping", timeout=1.0):
+                    break
+                time.sleep(0.2)
         threading.Thread(target=self._tail, args=(generation, True), daemon=True).start()
         threading.Thread(target=self._reap, daemon=True).start()
         threading.Thread(target=self._await_ready, daemon=True).start()
@@ -403,12 +449,10 @@ class Managed:
             return log_fd, subprocess.DEVNULL
 
         if WINDOWS:
-            # No FIFO, and no equivalent of the trick below: a Windows pipe
-            # reaches EOF as soon as the last writing handle closes, and the
-            # panel holds that handle. So console servers keep an ordinary
-            # pipe, and the panel closing ends their console — which most
-            # cores treat as "shut down". Non-console servers are unaffected.
-            return log_fd, subprocess.PIPE
+            # No FIFO on Windows: a pipe reaches EOF as soon as its last
+            # writer closes. The holder (wowhold.py) owns the server's stdin
+            # instead and outlives the panel, so the panel gives it nothing.
+            return log_fd, subprocess.DEVNULL
 
         self.fifo_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.fifo_path.is_fifo():
@@ -424,16 +468,23 @@ class Managed:
         """Whether this server has a console pipe outliving the panel."""
         return not WINDOWS and self.fifo_path.is_fifo()
 
+    def hold(self, *msg, timeout: float = 5.0):
+        """Ask this server's Windows holder something; None if there is none."""
+        if not WINDOWS:
+            return None
+        return wowhold.call(STATE_DIR, self.name, msg, timeout)
+
     def can_send(self) -> bool:
         """Whether a console command can reach this server right now.
 
         On POSIX the FIFO is enough, so even a server an earlier panel started
-        can be driven. On Windows only a pipe this panel itself holds will do.
+        can be driven. On Windows the holder's pipe plays the same part.
         """
         if not self.wants_console:
             return False
         if WINDOWS:
-            return bool(self.owns_process() and self.proc and self.proc.stdin)
+            reply = self.hold("ping")
+            return bool(reply and reply[0] == "ok")
         return self.has_fifo()
 
     def _await_ready(self) -> None:
@@ -449,7 +500,7 @@ class Managed:
                 return
             if rport and port_open(int(rport)):
                 break
-            if rx and any(rx.search(l) for l in self.snapshot()[-400:]):
+            if rx and any(rx.search(l) for l in self._this_run()[-400:]):
                 break
             if not rport and not rx:
                 break
@@ -458,6 +509,20 @@ class Managed:
         if self.is_running():
             self.state = "running"
             self.emit(f"*** {self.display} ready ***")
+
+    def _this_run(self) -> list[str]:
+        """The console lines since the latest start.
+
+        The ring buffer keeps earlier runs too, and a readiness pattern
+        matched in the previous run's output would call a server that has
+        only just been started ready.
+        """
+        lines = self.snapshot()
+        marker = f"*** starting {self.display} ***"
+        for i in range(len(lines) - 1, -1, -1):
+            if lines[i] == marker:
+                return lines[i + 1:]
+        return lines
 
     def send(self, text: str) -> tuple[bool, str]:
         """Write one command into the server's console FIFO.
@@ -481,9 +546,10 @@ class Managed:
         line = text.rstrip("\n") + "\n"
         try:
             if WINDOWS:
-                assert self.proc and self.proc.stdin
-                self.proc.stdin.write(line.encode())
-                self.proc.stdin.flush()
+                reply = self.hold("line", line)
+                if not reply or reply[0] != "ok":
+                    raise OSError(reply[1] if reply else "the console holder "
+                                  "did not answer")
             else:
                 if self.fifo_fd is None:
                     # O_NONBLOCK turns "nobody is reading this" into an
@@ -510,15 +576,24 @@ class Managed:
         console, or through a stop_command, not through this.
         """
         if WINDOWS:
-            if self.owns_process() and self.proc:
-                (self.proc.kill if force else self.proc.terminate)()
-                return
-            if self.adopted_pid and psutil is not None:
+            # Politely first: the holder shares the server's console and can
+            # send it Ctrl+Break, which cores treat as "shut down".
+            if not force:
+                reply = self.hold("break")
+                if reply and reply[0] == "ok":
+                    return
+            # Otherwise TerminateProcess, on the server itself. Killing only
+            # the holder would leave the server running; the holder exits on
+            # its own once the server is gone.
+            reply = self.hold("ping", timeout=2.0)
+            pid = int(reply[1]) if reply and reply[0] == "ok" else self.adopted_pid
+            if pid:
                 try:
-                    proc = psutil.Process(self.adopted_pid)
-                    (proc.kill if force else proc.terminate)()
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    os.kill(pid, signal.SIGTERM)   # Windows: TerminateProcess
+                except OSError:
                     pass
+            elif self.owns_process() and self.proc:
+                self.proc.kill()
             return
 
         sig = signal.SIGKILL if force else signal.SIGTERM
@@ -587,15 +662,26 @@ class Managed:
             self._terminate()
 
         deadline = time.time() + timeout
+        nudge = time.time() + 3
         while time.time() < deadline:
             self.refresh()
             if not self.is_running():
                 break
+            # A Windows core unblocks its console thread at shutdown by
+            # faking an Enter key into its console (CMaNGOS: Master.cpp,
+            # WriteConsoleInput). Our server's stdin is a pipe, so that key
+            # never arrives and the process sits at "Halting process..."
+            # until killed. An empty line does the same job, and a running
+            # core ignores empty lines.
+            if WINDOWS and self.wants_console and time.time() >= nudge:
+                nudge = time.time() + 3
+                self.hold("line", "", timeout=1.0)
             time.sleep(0.5)
 
         self.refresh()
         if self.is_running():
-            self.emit("*** graceful stop timed out — terminating ***")
+            self.emit("*** graceful stop timed out — "
+                      + ("sending Ctrl+Break ***" if WINDOWS else "terminating ***"))
             self._terminate()
             for _ in range(10):
                 time.sleep(0.5)
@@ -871,12 +957,34 @@ def detect_lan() -> tuple[str, str]:
                     break
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
+    elif WINDOWS and shutil.which("powershell"):
+        # The prefix length of the interface holding that address.
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 f"(Get-NetIPAddress -AddressFamily IPv4 -IPAddress '{ip}')"
+                 ".PrefixLength"],
+                capture_output=True, text=True, timeout=15,
+                stdin=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW).stdout.split()
+            if out and out[0].isdigit():
+                subnet = str(ipaddress.ip_interface(f"{ip}/{out[0]}").network)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
     return ip, subnet
 
 
+_LAN_CACHE: tuple[float, tuple[str, str]] = (0.0, ("", ""))
+
+
 def lan_address() -> tuple[str, str]:
+    global _LAN_CACHE
     override = str(NET.get("lan_address", "")).strip()
-    ip, subnet = detect_lan()
+    # Cached briefly: on Windows the subnet comes from PowerShell, which
+    # takes a second or so, and the card is read on every refresh.
+    if time.time() - _LAN_CACHE[0] > 30:
+        _LAN_CACHE = (time.time(), detect_lan())
+    ip, subnet = _LAN_CACHE[1]
     return (override or ip), subnet
 
 
@@ -1478,10 +1586,6 @@ def main() -> int:
         print(f"managing: {', '.join(SERVERS[n].display for n in ORDER)}")
     for line in preflight():
         print(f"  ! {line}")
-    if WINDOWS and any(s.wants_console for s in SERVERS.values()):
-        print("  ! Windows: a console server's input is an ordinary pipe, so "
-              "closing this panel ends its console and most cores then shut "
-              "down. Stop the panel only when you mean to stop the realm.")
 
     if APP.get("autostart", False):
         threading.Thread(target=start_all, daemon=True).start()

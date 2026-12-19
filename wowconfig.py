@@ -92,8 +92,10 @@ def expand(value, vars: dict[str, str], seen: tuple[str, ...] = ()):
 
 
 def load_config(path: Path) -> dict:
-    with open(path, "rb") as fh:
-        cfg = tomllib.load(fh)
+    # utf-8-sig: Windows editors and PowerShell 5.1 (Set-Content -Encoding
+    # utf8) write a byte-order mark, which tomllib rejects as "Invalid
+    # statement at line 1".
+    cfg = tomllib.loads(path.read_bytes().decode("utf-8-sig"))
     vars = dict(cfg.get("vars", {}))
     # Built-ins, overridable: a config that lives next to the server install
     # can say ${config_dir}/../bin and never mention an absolute path.

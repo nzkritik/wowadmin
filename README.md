@@ -36,10 +36,11 @@ untested starting points and are clearly labelled as such.
   the panel tails, and takes console input through a FIFO. Neither stream
   belongs to the panel process, so closing it — or killing it, or a crash —
   leaves your realm running, and the next panel picks the consoles back up.
-  (On Windows this holds for servers without a console; see
-  [Windows](#windows).)
+  On Windows a small holder process plays the FIFO's part; see
+  [Windows](#windows).
 - **Graceful shutdown first**: the world server is asked to shut down through
-  its own console, then SIGTERM, then SIGKILL, with your timeout between.
+  its own console, then SIGTERM (Ctrl+Break on Windows), then a kill, with
+  your timeout between.
 - **Retries during startup** for the server that always loses the race with
   the database.
 - **Who's online**, from your own SQL. Any number of named filters become a
@@ -70,7 +71,7 @@ untested starting points and are clearly labelled as such.
 
 ## Requirements
 
-- Linux, or Windows with the caveats in [Windows](#windows)
+- Linux or Windows 10/11 (see [Windows](#windows))
 - Python **3.11+** — nothing else. The panel is stdlib-only.
 - Optionally `psutil`, and only for one feature: detecting servers that were
   started outside the panel. Without it, those show as stopped. Install it
@@ -107,43 +108,61 @@ path typo.
 ### Windows
 
 Most WoW emulator repacks are Windows-native, so `run.bat` is there and the
-panel works — but two POSIX facilities have no equivalent, and the difference
-is worth knowing before you rely on it.
+panel does the same job as on Linux.
 
-**Verified on Linux only.** The Windows paths are written and their branches
-are exercised, but I have no Windows machine to run a realm on. Reports
-welcome; treat it as untested.
+**Tested on Windows 11** (2026-12-20) with a CMaNGOS Classic realm (MariaDB
+12.3, realmd, mangosd with playerbots) and with `tests/smoke.py`, using the
+embeddable Python 3.13 and no psutil. What was checked:
 
-**A console server stops with the panel.** On Linux each server's console
-input is a FIFO the panel opens read-write, so the input never reaches
-end-of-file and the realm outlives the panel. Windows pipes reach EOF as soon
-as the last writing handle closes, and the panel holds that handle, so a
-server with `console = true` gets an ordinary pipe: close the panel and its
-console ends, which most cores treat as "shut down". Servers *without* a
-console — your database, your auth server — are unaffected and keep running.
-The panel says this at startup rather than leaving you to find out.
+| | Result |
+| --- | --- |
+| Start in order, readiness, live consoles | works |
+| World console commands (`server info`) | works |
+| Panel killed while the realm runs; new panel started | realm keeps running; the new panel finds all three servers and drives the world console |
+| World stop through its console | clean, about 4 s |
+| realmd and MariaDB stopped without a `stop_command` | clean: Ctrl+Break, "Halting process" / InnoDB "Shutdown complete" |
+| Network card: LAN address, subnet, firewall rule on and off | works (run with administrator rights; the UAC prompt path is untested) |
 
-For the same reason, a console server the panel did not start cannot be sent
-commands on Windows; it still shows up, with its uptime, and can be stopped.
+**How it works: the console holder.** Linux keeps a server's console input
+in a FIFO that outlives the panel. Windows pipes end when their last writer
+closes, so on Windows the panel starts each server through a small holder
+process (`wowhold.py`, run as `app.py --hold`). The holder owns the server's
+stdin, takes requests over a named pipe that any later panel can reach
+(authenticated with a per-user key in the state directory), and exits when
+its server does. It also shares a hidden console with its server, so it can
+send it **Ctrl+Break**, which emulator cores handle as "shut down": that is
+the polite stop Windows otherwise lacks. And because a holder knows its
+server's PID, the panel finds its servers again without psutil.
 
-**Give every non-console server a `stop_command`.** Windows has no SIGTERM: a
-signal is `TerminateProcess`, which is a kill, not a request. The console path
-(`stop_console_command`) is graceful and works. For anything else — a database,
-above all — set `stop_command` to its own shutdown tool, e.g.
+**A world server stuck at "Halting process...".** At shutdown a Windows
+CMaNGOS core frees its console thread by faking an Enter key into its
+console; with a pipe for stdin that key never arrives. The panel sends an
+empty line every few seconds while a console server is stopping, which does
+the same job (a running core ignores empty lines).
+
+**A `stop_command` is still the best stop** for a database, since it does not
+depend on how the program treats Ctrl+Break:
 
 ```toml
 stop_command = ['C:/wow/mysql/bin/mysqladmin.exe', '--defaults-file=C:/wow/my.cnf', '-u', 'root', 'shutdown']
 ```
 
+**The world server needs its console on** (`Console.Enable = 1`, the
+default). With it off the panel can still start and stop the realm, but
+commands go nowhere and a stop falls back to Ctrl+Break after the timeout.
+
 **Write paths with forward slashes**, or TOML will read your backslashes as
-escapes: `"C:\wow\bin"` is an invalid escape sequence and the config will not
-load. `"C:/wow/bin"` works everywhere, and a TOML *literal* string in single
-quotes — `'C:\wow\bin'` — takes backslashes as written. Remember the `.exe`
-on every `executable`.
+escapes: `"C:\wow\bin"` is an invalid escape sequence and the config will
+not load. `"C:/wow/bin"` works everywhere, and a TOML *literal* string in
+single quotes, `'C:\wow\bin'`, takes backslashes as written. Remember the
+`.exe` on every `executable`. A config saved as UTF-8 with a byte-order mark
+(Notepad, PowerShell 5.1) is fine.
 
-Logs and console pipes go to `%LOCALAPPDATA%\wowadmin\<config name>\`.
+Logs, the holders' key and their state go to
+`%LOCALAPPDATA%\wowadmin\<config name>\`.
 
-`psutil` is optional here too, and installs with `py -m pip install psutil`.
+`psutil` is optional here too (`py -m pip install psutil`): it adds servers
+started entirely outside the panel, such as from a `.bat` file.
 
 ### A desktop launcher
 
@@ -416,8 +435,23 @@ firewall_status = ["/usr/local/sbin/wowadmin-firewall", "status"]
 
 Opening runs the firewall first and only then hands out the LAN address.
 Closing does it the other way round, so clients are never sent somewhere they
-cannot reach. On Windows, point the three commands at your own `netsh
-advfirewall` script; this is untested.
+cannot reach.
+
+On Windows, `tools/wowadmin-firewall.ps1` does the same job with one inbound
+rule named `wowadmin realm` (TCP, the given ports, `LocalSubnet` only).
+`open` and `close` need administrator rights and ask through UAC when the
+panel has none; `status` needs none:
+
+```toml
+firewall_open   = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/wowadmin/tools/wowadmin-firewall.ps1", "open", "3724,8085"]
+firewall_close  = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/wowadmin/tools/wowadmin-firewall.ps1", "close", "3724,8085"]
+firewall_status = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/wowadmin/tools/wowadmin-firewall.ps1", "status", "3724,8085"]
+```
+
+If LAN players still cannot connect while the card says open, look for a
+*block* rule for realmd or mangosd: Windows creates one when its "allow this
+app?" prompt is cancelled, and block rules win over allow rules. The LAN
+subnet on Windows comes from PowerShell (`Get-NetIPAddress`).
 
 ## Security
 
@@ -471,8 +505,12 @@ the panel and `psutil` is not installed. That is the one feature that needs it.
 
 `python3 tests/smoke.py` (or `py -3 tests\smoke.py`) starts a panel against a stand-in server in a
 temporary directory and exercises every endpoint — start, readiness, console,
-config editor, graceful stop — once with bots configured and once without. It
-needs no realm and no database. Run it before sending a change; a panel that
+config editor, graceful stop — once with bots configured and once without.
+It also kills the panel mid-run and checks a new one takes over the running
+servers and their console, that a server without a console is stopped
+politely (SIGTERM, or Ctrl+Break through the holder on Windows), and on
+Windows that a world server blocked at shutdown is nudged free. It runs on
+Linux and Windows and needs no realm and no database. Run it before sending a change; a panel that
 prints its banner can still fail on the first request.
 
 `python3 tests/tmux_smoke.py` does the same for terminal mode, on a private

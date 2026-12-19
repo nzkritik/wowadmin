@@ -69,8 +69,15 @@ def post(path: str, payload: dict) -> tuple[int, object]:
             return exc.code, None
 
 
+WINDOWS = os.name == "nt"
+
 STAND_IN = '''#!/usr/bin/env python3
-"""Stand-in world server: announces itself, then obeys console commands."""
+"""Stand-in world server: announces itself, then obeys console commands.
+
+With --needs-nudge it behaves like CMaNGOS on Windows: after "server
+shutdown" its console thread stays blocked until one more line arrives
+(the core fakes an Enter key into a console it does not have).
+"""
 import sys, time
 print("Stand-in starting", flush=True)
 time.sleep(0.3)
@@ -80,7 +87,25 @@ for line in sys.stdin:
     print(f"[server] {cmd}", flush=True)
     if cmd.startswith("server shutdown"):
         print("[server] halting", flush=True)
+        if "--needs-nudge" in sys.argv:
+            sys.stdin.readline()
+            print("[server] console unblocked", flush=True)
         sys.exit(0)
+'''
+
+# A server without a console, stopped by signal: Ctrl+Break on Windows (sent
+# by the holder), SIGTERM elsewhere. It says which, so the test can tell a
+# polite stop from a kill.
+STAND_IN_AUTH = '''#!/usr/bin/env python3
+import signal, sys, time
+def polite(signum, frame):
+    print(f"[auth] stopping politely on {signal.Signals(signum).name}", flush=True)
+    sys.exit(0)
+signal.signal(getattr(signal, "SIGBREAK", signal.SIGTERM), polite)
+signal.signal(signal.SIGTERM, polite)
+print("Auth ready", flush=True)
+while True:
+    time.sleep(0.2)
 '''
 
 CONFIG = '''
@@ -116,11 +141,19 @@ default_filter = "All Online"
 
 [servers.world]
 display_name = "Stand-in World"
-executable = "{here}/standin.py"
+executable = "{world_exe}"
+args = {world_args}
 console = true
 ready_pattern = "World initialized"
 ready_timeout = 20.0
 stop_console_command = "server shutdown {{delay}}"
+
+[servers.auth]
+display_name = "Stand-in Auth"
+executable = "{auth_exe}"
+args = {auth_args}
+ready_pattern = "Auth ready"
+ready_timeout = 20.0
 
 [configs]
 enabled = true
@@ -128,6 +161,27 @@ backup = false
 [configs.files]
 "notes.txt" = "{here}/notes.txt"
 '''
+
+
+def by_name(st: dict, name: str) -> dict:
+    return next(s for s in st["servers"] if s["name"] == name)
+
+
+def server_state(name: str) -> str:
+    try:
+        _, st = get("/api/state")
+        return by_name(st, name)["state"]
+    except (OSError, StopIteration, KeyError):
+        return "?"
+
+
+def wait_state(name: str, want: str, timeout: float = 25) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if server_state(name) == want:
+            return True
+        time.sleep(0.4)
+    return False
 
 
 def start_panel(cfg: Path) -> subprocess.Popen:
@@ -156,9 +210,22 @@ def run(tmp: Path, bots: bool) -> None:
     here.mkdir()
     (here / "standin.py").write_text(STAND_IN)
     (here / "standin.py").chmod(0o755)
+    (here / "auth.py").write_text(STAND_IN_AUTH)
+    (here / "auth.py").chmod(0o755)
     (here / "notes.txt").write_text("original\n")
     cfg = here / "wowadmin.toml"
-    cfg.write_text(CONFIG.format(here=here, port=PORT,
+    # Windows runs a script only through its interpreter; elsewhere the
+    # shebang does it, as a real server binary would be run.
+    h = here.as_posix()
+    if WINDOWS:
+        py = Path(sys.executable).as_posix()
+        exes = dict(world_exe=py, auth_exe=py,
+                    world_args=json.dumps([f"{h}/standin.py", "--needs-nudge"]),
+                    auth_args=json.dumps([f"{h}/auth.py"]))
+    else:
+        exes = dict(world_exe=f"{h}/standin.py", auth_exe=f"{h}/auth.py",
+                    world_args="[]", auth_args="[]")
+    cfg.write_text(CONFIG.format(here=h, port=PORT, **exes,
                                  bot_pattern="RNDBOT%" if bots else ""))
 
     panel = start_panel(cfg)
@@ -215,6 +282,42 @@ def run(tmp: Path, bots: bool) -> None:
               next(i for i, l in enumerate(hist["lines"]) if l == "> hello") <
               next(i for i, l in enumerate(hist["lines"]) if "[server] hello" in l))
 
+        # --- a server without a console ------------------------------------
+        code, r = post("/api/start", {"server": "auth"})
+        check("auth start accepted", code == 200 and r.get("ok"), str(r))
+        check("auth reaches running", wait_state("auth", "running"))
+
+        # --- the realm outlives the panel -----------------------------------
+        # Linux: the console is a FIFO; Windows: the holder (wowhold.py).
+        # Either way a new panel must find the servers and drive the console.
+        panel.terminate()
+        panel.wait(timeout=10)
+        time.sleep(1)
+        panel = start_panel(cfg)
+        check("world still running under a new panel",
+              wait_state("world", "running", 15), server_state("world"))
+        check("auth still running under a new panel",
+              wait_state("auth", "running", 15), server_state("auth"))
+        _, st = get("/api/state")
+        check("console reachable from the new panel",
+              by_name(st, "world")["console_ready"])
+        code, r = post("/api/command", {"command": "again"})
+        check("command from the new panel accepted",
+              code == 200 and r.get("ok"), str(r))
+        time.sleep(1.5)
+        _, hist = get("/api/history?server=world")
+        check("command from the new panel reached the server",
+              any("[server] again" in l for l in hist["lines"]),
+              str(hist["lines"][-5:]))
+
+        # --- polite stop of a server without a console ----------------------
+        code, r = post("/api/stop", {"server": "auth"})
+        check("auth stop accepted", code == 200 and r.get("ok"), str(r))
+        _, hist = get("/api/history?server=auth")
+        check("auth stopped politely (Ctrl+Break / SIGTERM), not killed",
+              any("stopping politely" in l for l in hist["lines"]),
+              str(hist["lines"][-5:]))
+
         # --- config editor --------------------------------------------------
         code, cfgs = get("/api/configs")
         check("/api/configs", code == 200 and "notes.txt" in cfgs["files"])
@@ -252,8 +355,17 @@ def run(tmp: Path, bots: bool) -> None:
         check("non-JSON POST refused (cross-site guard)", code == 415)
 
         # --- graceful stop --------------------------------------------------
+        t0 = time.time()
         code, r = post("/api/stop", {"server": "world"})
+        took = time.time() - t0
         check("stop accepted", code == 200 and r.get("ok"), str(r))
+        # shutdown_timeout is 30 s: hitting it would mean the stand-in sat
+        # blocked like an un-nudged Windows core and was killed.
+        check("stop finished well before the timeout", took < 20, f"{took:.1f}s")
+        if WINDOWS:
+            _, hist = get("/api/history?server=world")
+            check("blocked console thread nudged at shutdown",
+                  any("console unblocked" in l for l in hist["lines"]))
         _, hist = get("/api/history?server=world")
         check("stopped through its own console",
               any("server shutdown" in l for l in hist["lines"]))
