@@ -13,7 +13,7 @@ branding lives in one TOML file, so it can be pointed at other cores
 (CMaNGOS TBC/WotLK, AzerothCore, TrinityCore or forks); the profiles for
 those are unsupported starting points.
 
-![The panel running a CMaNGOS Classic realm](docs/screenshot.png)
+![The panel running a Local Classic WoW realm on Windows](docs/screenshot.png)
 
 ## Who this is for
 
