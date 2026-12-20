@@ -39,8 +39,8 @@ VERSION = 1
 SUFFIX = ".wowacct"
 MAX_UPLOAD = 20 * 1024 * 1024          # a big character dump is ~200 KB
 MAX_DUMP = 8 * 1024 * 1024
-ACCOUNT_RX = re.compile(r"^[A-Za-z0-9]{3,16}$")
-CHARNAME_RX = re.compile(r"^[A-Za-z]{2,12}$")
+ACCOUNT_RX = re.compile(r"^[A-Za-z0-9]{3,16}\Z")  # \Z: "$" would let a trailing newline through
+CHARNAME_RX = re.compile(r"^[A-Za-z]{2,12}\Z")
 
 # Columns of the account row never carried between realms: ids, sessions, and
 # per-realm bookkeeping that would be wrong (or a lock-out) somewhere else.
@@ -83,7 +83,8 @@ def sql_str(value) -> str:
     s = str(value)
     if "\x00" in s:
         raise TransferError("refusing a value with a NUL byte")
-    return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    # '' rather than \' so the quoting holds under NO_BACKSLASH_ESCAPES too.
+    return "'" + s.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
 def check_dump(text: str, allowed: set[str] = DUMP_TABLES) -> str | None:

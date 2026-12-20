@@ -565,6 +565,35 @@ tmux server that can't touch your own sessions: ordered start with retries,
 console and signal stops, servers running outside the session, and the
 control window's keys. It needs `tmux`.
 
+## Part of the Local Classic WoW set
+
+wowadmin works with many cores (see [Who this is for](#who-this-is-for)),
+but it is also one piece of the Local Classic WoW realm, whose repositories
+are built and tested as one set:
+
+| Repository | Role |
+| --- | --- |
+| [local-classic-wow-server](https://github.com/nzkritik/local-classic-wow-server) | The realm: SQL, config, tools, packaging; pins the next three as submodules |
+| [mangos-classic](https://github.com/nzkritik/mangos-classic) (branch `custom`) | CMaNGOS Classic core with this realm's commits |
+| [playerbots](https://github.com/nzkritik/playerbots) (branch `custom`) | CMaNGOS PlayerBots with this realm's commits |
+| [cmangos/classic-db](https://github.com/cmangos/classic-db) | Stock world database, at the pinned commit |
+| [wowadmin](https://github.com/nzkritik/wowadmin) | Server control panel; account export/import |
+| [wowsite](https://github.com/nzkritik/wowsite) | Realm website: sign-up and account page |
+| [wowlauncher](https://github.com/nzkritik/wowlauncher) | Client launcher |
+
+The tested combination is the realm repository at a release tag, with the
+core, PlayerBots and world-database commits that tag pins, and the latest
+commit of wowadmin, wowsite and wowlauncher. Other combinations (upstream
+CMaNGOS or PlayerBots, another branch, a different world-database revision,
+older tools) may not compile, may fail the database updates, or may behave
+differently. Mix them at your own risk.
+
+On its own, wowadmin's profiles for other cores are unaffected by this. For
+the Local Classic WoW realm, and for [account export and
+import](#accounts-export-and-import) on any CMaNGOS realm, use matching
+versions: a character dump only loads into a core with the same character
+database version.
+
 ## Contributing
 
 Profiles for cores not covered here are very welcome, especially tested ones:

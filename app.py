@@ -971,7 +971,7 @@ def population() -> dict:
 
 NET = CFG.get("network", {})
 # Substituted into SQL, so it must be an IP literal or a hostname, nothing else.
-ADDRESS_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
+ADDRESS_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}\Z")  # \Z: no trailing newline
 
 
 def detect_lan() -> tuple[str, str]:

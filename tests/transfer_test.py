@@ -82,10 +82,16 @@ class Srp6(unittest.TestCase):
 
 class Quoting(unittest.TestCase):
     def test_sql_str(self):
-        self.assertEqual(wt.sql_str("O'Brien\\"), "'O\\'Brien\\\\'")
+        self.assertEqual(wt.sql_str("O'Brien\\"), "'O''Brien\\\\'")
         self.assertEqual(wt.sql_str(None), "NULL")
         with self.assertRaises(wt.TransferError):
             wt.sql_str("a\x00b")
+
+    def test_names_refuse_trailing_newline(self):
+        # A console command built from a name must never gain a second line.
+        self.assertIsNone(wt.ACCOUNT_RX.match("ADMIN\n"))
+        self.assertIsNone(wt.CHARNAME_RX.match("Bob\n"))
+        self.assertTrue(wt.ACCOUNT_RX.match("Admin1"))
 
 
 class Upload(unittest.TestCase):
