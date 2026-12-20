@@ -1,4 +1,6 @@
-# AzerothCore (WotLK 3.3.5a) — VERIFIED against a live AzerothCore fork.
+# AzerothCore (WotLK 3.3.5a) — UNSUPPORTED. Worked against a live AzerothCore
+# fork in 2026; that install is gone and this profile is no longer tested.
+# Account transfer ([transfer]) is CMaNGOS-only and refuses this database.
 #
 # Assumes the layout AzerothCore's own install produces: bin/, etc/, and a
 # MySQL tarball unpacked under the server root. If you use your distro's MySQL

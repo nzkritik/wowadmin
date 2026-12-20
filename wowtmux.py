@@ -215,7 +215,14 @@ class Realm:
     def pane_pids(self) -> set[int]:
         """PIDs of the live processes in this session's panes."""
         out = tmux_out("list-panes", "-s", "-t", f"={self.session}", "-F", "#{pane_dead} #{pane_pid}")
-        return {int(pid) for dead, pid in (l.split() for l in out.splitlines() if l) if dead == "0"}
+        # tmux 3.8 prints an empty pane_pid for a dead pane, so a line can be
+        # just "1": only live panes with a pid count.
+        pids = set()
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "0" and parts[1].isdigit():
+                pids.add(int(parts[1]))
+        return pids
 
     def external_pid(self, name: str) -> int:
         """A copy of this server running somewhere other than this session's panes."""

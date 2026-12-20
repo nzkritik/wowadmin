@@ -275,7 +275,7 @@ backup  = true          # write <file>.bak-<timestamp> before saving
 # running from this panel, and the characters logged out.
 # Tested on CMaNGOS Classic. The SQL is CMaNGOS's realmd schema (account with
 # s/v, realmcharacters); TrinityCore and AzerothCore store accounts differently
-# and are not supported yet. Exports land in the state dir (see [app].log_dir).
+# and are not supported: the panel checks the schema and refuses them. Exports land in the state dir (see [app].log_dir).
 [transfer]
 enabled = false
 # realmd_db      = "classicrealmd"

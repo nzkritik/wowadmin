@@ -5,9 +5,13 @@ Start and stop your database, auth and world servers in the right order, watch
 each one's console, type into the world console, see who is online, and edit
 your `.conf` files — in one browser tab.
 
-It is core-agnostic. Every path, port, query, readiness signal and piece of
-branding lives in one TOML file, so the same code drives CMaNGOS, AzerothCore,
-TrinityCore or a fork of any of them without touching the source.
+It is built and tested for the
+[Local Classic WoW](https://github.com/nzkritik/local-classic-wow-server)
+realm (CMaNGOS Classic 1.12.1 with PlayerBots), and that is the only
+supported setup. Every path, port, query, readiness signal and piece of
+branding lives in one TOML file, so it can be pointed at other cores
+(CMaNGOS TBC/WotLK, AzerothCore, TrinityCore or forks); the profiles for
+those are unsupported starting points.
 
 ![The panel running a CMaNGOS Classic realm](docs/screenshot.png)
 
@@ -19,10 +23,15 @@ If you run a public realm with other admins, you want something with accounts,
 audit logs and a real process supervisor — this is not that (see
 [Security](#security)).
 
-Tested against two live installs: **CMaNGOS Classic 1.12.1** (bundled MariaDB,
-`realmd` + `mangosd`, playerbots) and an **AzerothCore 3.3.5a fork** (bundled
-MySQL 8.4, `authserver` + `worldserver`). Profiles for other cores ship as
-untested starting points and are clearly labelled as such.
+| Setup | Status |
+| --- | --- |
+| **CMaNGOS Classic 1.12.1** + PlayerBots, as in Local Classic WoW (bundled MariaDB, `realmd` + `mangosd`), Linux and Windows | **Supported and tested**, every feature |
+| AzerothCore 3.3.5a (`examples/azerothcore-wotlk.toml`) | Worked once against a live AzerothCore fork in 2026; that install is gone and it is no longer tested. No account transfer |
+| CMaNGOS TBC/WotLK, TrinityCore (`examples/`) | Untested starting points. No account transfer |
+
+Features that depend on the core are marked as such: bot views need a
+`bot_pattern` and hide themselves without one, and account export/import is
+CMaNGOS Classic only (it checks the database and refuses anything else).
 
 ## What it does
 
@@ -464,6 +473,13 @@ and loads such a file onto this realm or another. Each option has a **?**
 next to it that explains it. Turn it on with a `[transfer]` section; see
 `examples/cmangos-classic.toml`.
 
+**CMaNGOS Classic only.** It uses CMaNGOS's `pdump` format and its SRP6
+columns (`account.s`, `account.v`). Before doing anything it checks the
+database for them and for `character_db_version`; on AzerothCore,
+TrinityCore or anything else missing them, the card shows why and stays
+disabled. CMaNGOS TBC/WotLK pass that check but are untested; their dumps
+carry extra tables, which `[transfer] extra_dump_tables` would have to list.
+
 - **What is in the file:** the account (name, password hash, GM level, email,
   join date) and, for each character, the core's own `pdump write` output:
   items, bags, bank, pets, quests, spells, reputation, mail. The password
@@ -588,17 +604,17 @@ CMaNGOS or PlayerBots, another branch, a different world-database revision,
 older tools) may not compile, may fail the database updates, or may behave
 differently. Mix them at your own risk.
 
-On its own, wowadmin's profiles for other cores are unaffected by this. For
-the Local Classic WoW realm, and for [account export and
-import](#accounts-export-and-import) on any CMaNGOS realm, use matching
-versions: a character dump only loads into a core with the same character
-database version.
+This set is wowadmin's supported setup. For [account export and
+import](#accounts-export-and-import), use matching versions on both realms: a
+character dump only loads into a core with the same character database
+version.
 
 ## Contributing
 
-Profiles for cores not covered here are very welcome, especially tested ones:
-say in the header which core, which version and which install layout you ran
-it against. Corrections to the untested profiles are just as useful.
+The focus is the Local Classic WoW realm. Fixes to the profiles for other
+cores are welcome, especially tested ones: say in the header which core,
+version and install layout you ran it against. Support for other cores
+beyond the profiles is not planned.
 
 ## Licence
 

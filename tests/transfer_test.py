@@ -80,6 +80,46 @@ class Srp6(unittest.TestCase):
         self.assertNotEqual(wt.srp6_make("a", "b"), wt.srp6_make("a", "b"))
 
 
+CMANGOS = {"account": ["id", "username", "s", "v", "gmlevel"],
+           "characters": ["guid", "account", "name", "at_login"],
+           "character_db_version": ["required_z2800_01_characters"]}
+ACORE = {"account": ["id", "username", "salt", "verifier"],
+         "characters": ["guid", "account", "name", "at_login"]}
+
+
+def schema_query(tables):
+    """A fake query(): information_schema answers from `tables`, else nothing."""
+    def query(sql):
+        if "information_schema.columns" in sql:
+            for name, cols in tables.items():
+                if f"table_name = '{name}'" in sql:
+                    return {"columns": ["c"], "rows": [[c] for c in cols]}
+        return {"columns": [], "rows": []}
+    return query
+
+
+cmangos_query = schema_query(CMANGOS)
+
+
+class Schema(unittest.TestCase):
+    def make(self, tables):
+        return wt.Transfer({"realmd_db": "r", "characters_db": "c"}, schema_query(tables),
+                           lambda: None, Path(tempfile.mkdtemp()))
+
+    def test_cmangos_accepted(self):
+        self.make(CMANGOS)._check_schema()
+
+    def test_azerothcore_refused_before_anything_runs(self):
+        t = self.make(ACORE)
+        with self.assertRaises(wt.TransferError) as cm:
+            t._check_schema()
+        self.assertIn("r.account.s", str(cm.exception))
+        self.assertIn("c.character_db_version", str(cm.exception))
+        with self.assertRaises(wt.TransferError):
+            t.export("ALICE")
+        self.assertIn("blocked", t.ready())
+
+
 class Quoting(unittest.TestCase):
     def test_sql_str(self):
         self.assertEqual(wt.sql_str("O'Brien\\"), "'O''Brien\\\\'")
@@ -100,7 +140,7 @@ class Upload(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.t = wt.Transfer({"realmd_db": "r", "characters_db": "c"},
-                             lambda sql: {"columns": [], "rows": []}, lambda: None,
+                             cmangos_query, lambda: None,
                              Path(self.tmp.name))
 
     def tearDown(self):

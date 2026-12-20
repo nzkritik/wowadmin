@@ -164,6 +164,7 @@ class Transfer:
             raise ValueError("[transfer] extra_dump_tables: lower-case table names only")
         self.tables = DUMP_TABLES | extra
         self.lock = threading.Lock()
+        self._schema_ok = False
         for name in (self.rdb, self.cdb):
             if not re.fullmatch(r"[A-Za-z0-9_]+", name):
                 raise ValueError(f"[transfer] database name {name!r}")
@@ -245,10 +246,40 @@ class Transfer:
                 f"SELECT {self.realm_id}, {int(acct_id)}, COUNT(*) FROM {self.cdb}.characters "
                 f"WHERE account = {int(acct_id)}")
 
+    # What the transfer relies on, all CMaNGOS: SRP6 salt and verifier as
+    # account.s / account.v, the GM level on the account row, and the
+    # character_db_version guard that pdump writes. AzerothCore and TrinityCore
+    # keep salt/verifier as binary columns and GM levels elsewhere, and their
+    # dumps differ, so there the transfer refuses up front instead of failing
+    # half-way through an import.
+    SCHEMA = (("rdb", "account", ("username", "s", "v", "gmlevel")),
+              ("cdb", "characters", ("guid", "account", "name", "at_login")),
+              ("cdb", "character_db_version", ()))
+
+    def _check_schema(self) -> None:
+        if self._schema_ok:
+            return
+        missing = []
+        for db_attr, table, cols in self.SCHEMA:
+            db = getattr(self, db_attr)
+            rows = self._q("SELECT column_name AS c FROM information_schema.columns "
+                           f"WHERE table_schema = {sql_str(db)} AND table_name = {sql_str(table)}")
+            have = {str(r["c"]).lower() for r in rows}
+            if not have:
+                missing.append(f"{db}.{table}")
+            missing += [f"{db}.{table}.{c}" for c in cols if have and c not in have]
+        if missing:
+            raise TransferError("Account transfer needs a CMaNGOS database (tested on "
+                                "CMaNGOS Classic); this one lacks " + ", ".join(missing[:4])
+                                + ". Check [transfer] realmd_db / characters_db, or turn "
+                                "[transfer] off for this core.")
+        self._schema_ok = True
+
     def ready(self) -> dict:
         """Can a transfer run right now? For the panel to grey buttons out."""
         out = {"enabled": True}
         try:
+            self._check_schema()
             self._world()
         except TransferError as exc:
             out["blocked"] = str(exc)
@@ -268,6 +299,7 @@ class Transfer:
         if self._is_bot(name):
             raise TransferError("That is a playerbot account; those are not exported.")
         with self.lock:
+            self._check_schema()
             return self._export(name.upper(), dest)
 
     def _export(self, name: str, dest: Path | None) -> dict:
@@ -354,6 +386,7 @@ class Transfer:
                     raise TransferError(f"{c['name']}'s dump does not look like one the "
                                         f"server wrote ({why}); refusing it.")
                 (inbox / f"{i}.dump").write_text(text, "utf-8")
+            self._check_schema()    # after the file checks: a bad file says so even offline
             (inbox / "manifest.json").write_text(json.dumps(manifest), "utf-8")
         except Exception:
             shutil.rmtree(inbox, ignore_errors=True)
@@ -389,6 +422,7 @@ class Transfer:
         if not (inbox / "manifest.json").is_file():
             raise TransferError("That upload has expired; choose the file again.")
         with self.lock:
+            self._check_schema()
             opts = dict(opts)
             try:
                 res = self._import(inbox, opts)

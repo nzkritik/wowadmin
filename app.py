@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """wowadmin — a control panel for a local World of Warcraft emulator realm.
 
-Core-agnostic: every path, port, query, readiness signal and piece of branding
-comes from a TOML file, so the same code drives CMaNGOS Classic, AzerothCore,
-TrinityCore or a fork without edits. See wowadmin.example.toml.
+Built and tested for the Local Classic WoW realm (CMaNGOS Classic). Every path,
+port, query, readiness signal and piece of branding comes from a TOML file, so
+other cores can be configured too, unsupported. See wowadmin.example.toml.
 
 Stdlib only. Console output is a one-way stream, so it goes to the browser over
 Server-Sent Events rather than WebSockets; commands and control are ordinary
