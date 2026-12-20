@@ -18,6 +18,7 @@ a later panel can pick up their consoles again.
 from __future__ import annotations
 
 import argparse
+import base64
 import ipaddress
 import json
 import os
@@ -76,6 +77,27 @@ ARGS.add_argument("--no-browser", action="store_true",
                   help="do not open a browser on startup")
 ARGS.add_argument("--print-config", action="store_true",
                   help="dump the resolved config and exit")
+# Account transfer from the command line. These talk to the panel already
+# running for this config (the world console belongs to it), so start the
+# panel first. See [transfer] in wowadmin.example.toml.
+XFER = ARGS.add_argument_group("account export/import (needs the panel running)")
+XFER.add_argument("--export", metavar="ACCOUNT",
+                  help="export an account and its characters to a .wowacct file")
+XFER.add_argument("--out", metavar="FILE", help="where --export writes (default: here)")
+XFER.add_argument("--import", dest="import_file", metavar="FILE",
+                  help="import a .wowacct file; asks what to do on a clash")
+XFER.add_argument("--mode", choices=["merge", "new", "overwrite"],
+                  help="if the account exists with another password: add the characters "
+                       "to it (merge), import under a new name (new), or replace it "
+                       "(overwrite, keeps a backup export first)")
+XFER.add_argument("--as", dest="as_name", metavar="ACCOUNT",
+                  help="the new account name for --mode new (asks for its password)")
+XFER.add_argument("--rename", action="append", default=[], metavar="OLD=NEW",
+                  help="give an imported character a new name (repeatable)")
+XFER.add_argument("--only", action="append", default=[], metavar="NAME",
+                  help="import only these characters (repeatable)")
+XFER.add_argument("--yes", action="store_true",
+                  help="no questions: fail instead of asking")
 OPTS = ARGS.parse_args()
 
 CONFIG_PATH = find_config(OPTS.config)
@@ -1105,6 +1127,33 @@ def set_network(mode: str) -> dict:
     return {"ok": True, "address": address, "notes": notes}
 
 
+# --- account transfer --------------------------------------------------------
+
+TR = CFG.get("transfer", {})
+
+
+def transfer_console():
+    """The server pdump commands go to: [transfer].server, else the first
+    server with a console."""
+    named = TR.get("server")
+    if named in SERVERS and SERVERS[named].wants_console:
+        return SERVERS[named]
+    return next((s for s in SERVERS.values() if s.wants_console), None)
+
+
+def transfer_dir() -> Path:
+    raw = TR.get("dir")
+    return (Path(os.path.expanduser(str(raw))) if raw
+            else STATE_DIR / "transfers")
+
+
+TRANSFER = None
+if TR.get("enabled", False):
+    import wowtransfer
+    TRANSFER = wowtransfer.Transfer(TR, run_query, transfer_console, transfer_dir(),
+                                    str(CFG.get("realm", {}).get("name", "")))
+
+
 # --- branding --------------------------------------------------------------
 
 BRAND = CFG.get("branding", {})
@@ -1328,6 +1377,33 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/network":
             return self._json(network_state())
 
+        if path == "/api/transfer":
+            if TRANSFER is None:
+                return self._json({"enabled": False})
+            TRANSFER.cleanup()
+            out = TRANSFER.ready()
+            try:
+                out["accounts"] = TRANSFER.accounts()
+            except wowtransfer.TransferError as exc:
+                out["accounts_error"] = str(exc)
+            out["files"] = TRANSFER.exported()
+            out["dir"] = str(TRANSFER.dir)
+            return self._json(out)
+
+        if path == "/api/transfer/file":
+            target = TRANSFER.file_path(qs.get("name", [""])[0]) if TRANSFER else None
+            if target is None:
+                return self._json({"error": "not found"}, 404)
+            body = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path == "/api/stream":
             name = qs.get("server", [""])[0]
             if name not in SERVERS:
@@ -1368,6 +1444,8 @@ class Handler(BaseHTTPRequestHandler):
         if ctype != "application/json":
             return self._json({"error": "expected application/json"}, 415)
         length = int(self.headers.get("Content-Length", 0) or 0)
+        if length > 40 * 1024 * 1024:
+            return self._json({"error": "request too large"}, 413)
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:
@@ -1406,6 +1484,25 @@ class Handler(BaseHTTPRequestHandler):
             res = write_config(body.get("name", ""), body.get("content", ""),
                                body.get("mtime"))
             return self._json(res, 200 if "error" not in res else 400)
+
+        if path.startswith("/api/transfer/"):
+            if TRANSFER is None:
+                return self._json({"error": "account transfer is not enabled "
+                                            "([transfer] in the config)"}, 400)
+            try:
+                if path == "/api/transfer/export":
+                    return self._json(TRANSFER.export(str(body.get("account", ""))))
+                if path == "/api/transfer/inspect":
+                    try:
+                        data = base64.b64decode(str(body.get("data", "")), validate=True)
+                    except ValueError:
+                        return self._json({"error": "the upload was garbled"}, 400)
+                    return self._json(TRANSFER.inspect(data))
+                if path == "/api/transfer/import":
+                    return self._json(TRANSFER.run_import(str(body.get("token", "")), body))
+            except wowtransfer.TransferError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({"error": "not found"}, 404)
 
         if path == "/api/command":
             target = body.get("server") or ""
@@ -1553,6 +1650,12 @@ def preflight() -> list[str]:
 
 
 def main() -> int:
+    if OPTS.export or OPTS.import_file:
+        import wowtransfer
+        url = f"http://{APP.get('bind', '127.0.0.1')}:{int(APP.get('port', 8090))}"
+        if APP.get("bind") in (None, "0.0.0.0", "::"):
+            url = f"http://127.0.0.1:{int(APP.get('port', 8090))}"
+        return wowtransfer.cli(OPTS, url)
     if OPTS.print_config:
         json.dump(CFG, sys.stdout, indent=2, default=str)
         print()

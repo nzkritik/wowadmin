@@ -153,3 +153,12 @@ ports          = [3724, 8085]
 # Shown while the firewall is not managed or its state is unknown. {subnet}
 # and {ports} are filled in.
 firewall_hint  = "sudo tools/install-firewall-helper.sh --ports {ports}"
+
+# Accounts card: export/import accounts with their characters (see the README).
+[transfer]
+enabled       = true
+realmd_db     = "classicrealmd"
+characters_db = "classiccharacters"
+realm_id      = 1
+bot_pattern   = "${bot_pattern}"
+server        = "world"

@@ -157,6 +157,41 @@
                   border:1px solid var(--line); border-radius:5px; color:var(--fg);
                   font-family:var(--mono); font-size:11px; white-space:pre-wrap;
                   word-break:break-all; user-select:all; }
+
+  /* --- accounts: export / import --- */
+  .xrow { display:flex; gap:6px; align-items:center; margin-bottom:8px; }
+  .xrow input[type=text], dialog input[type=text], dialog input[type=password] {
+    flex:1; min-width:0; background:#0e0f15; color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:5px 8px; font-size:12.5px; }
+  .xrow input:focus, dialog input:focus { outline:none; border-color:var(--accent); }
+  .xfiles { margin-top:4px; font-size:11.5px; }
+  .xfiles a { color:var(--accent); font-family:var(--mono); }
+  /* the round ? that explains the thing next to it */
+  button.help { width:20px; height:20px; padding:0; border-radius:50%; flex:none;
+                font-size:11px; font-weight:700; line-height:18px; color:var(--dim); }
+  #helpPop { position:fixed; z-index:20; max-width:320px; padding:10px 12px;
+             background:#0e0f15; border:1px solid var(--accent); border-radius:8px;
+             box-shadow:0 8px 24px rgba(0,0,0,.6); font-size:12.5px; line-height:1.5; }
+  #helpPop b { color:var(--accent); }
+  dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line);
+           border-radius:10px; padding:0; width:min(560px, 94vw); }
+  dialog::backdrop { background:rgba(0,0,0,.6); }
+  dialog h3 { margin:0; padding:11px 14px; font-size:14px; color:var(--accent);
+              background:var(--panel2); border-bottom:1px solid var(--line); }
+  dialog .dbody { padding:12px 14px; max-height:70vh; overflow-y:auto; }
+  dialog .dfoot { display:flex; justify-content:flex-end; gap:8px; padding:10px 14px;
+                  border-top:1px solid var(--line); background:var(--panel2); }
+  dialog fieldset { border:1px solid var(--line); border-radius:7px; margin:0 0 12px; padding:8px 10px; }
+  dialog legend { color:var(--dim); font-size:11px; text-transform:uppercase; letter-spacing:.6px; padding:0 4px; }
+  .xchar { display:flex; align-items:center; gap:8px; padding:4px 0; font-size:12.5px; }
+  .xchar .nm { width:110px; font-weight:600; }
+  .xchar .lv { color:var(--dim); width:150px; }
+  .xopt { display:flex; align-items:center; gap:8px; padding:5px 0; }
+  .xopt label { flex:1; cursor:pointer; }
+  .xsub { margin:2px 0 6px 26px; display:flex; flex-direction:column; gap:6px; }
+  .xsub[hidden] { display:none; }
+  .xnote { font-size:12px; color:var(--dim); margin:6px 0; }
+  .xnote.warn { color:var(--warn); } .xnote.bad { color:var(--bad); } .xnote.good { color:var(--ok); }
 </style>
 </head>
 <body>
@@ -184,6 +219,24 @@
           <button data-mode="lan" title="Other PCs on your network can log in">Open to LAN</button>
         </div>
         <div class="netinfo" id="netInfo">—</div>
+      </div>
+    </div>
+    <div class="card" id="xferCard" style="margin-bottom:12px" hidden>
+      <h2>Accounts</h2>
+      <div class="body">
+        <div class="xrow">
+          <input type="text" id="xAcct" list="xAccts" placeholder="account name" autocomplete="off">
+          <button id="xExport">Export</button>
+          <button class="help" data-help="export" aria-label="About export">?</button>
+        </div>
+        <datalist id="xAccts"></datalist>
+        <div class="xrow">
+          <button id="xImport">Import a file…</button>
+          <input type="file" id="xFile" accept=".wowacct" hidden>
+          <span class="spacer"></span>
+          <button class="help" data-help="import" aria-label="About import">?</button>
+        </div>
+        <div class="netinfo" id="xInfo"></div>
       </div>
     </div>
     <div class="card">
@@ -230,6 +283,16 @@
     </div>
   </div>
 </main>
+
+<dialog id="xDlg">
+  <h3 id="xTitle">Import</h3>
+  <div class="dbody" id="xBody"></div>
+  <div class="dfoot">
+    <button id="xCancel">Cancel</button>
+    <button class="primary" id="xGo">Import</button>
+  </div>
+</dialog>
+<div id="helpPop" hidden></div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -678,6 +741,182 @@ $('#netSeg').onclick = async e => {
   setTimeout(() => { netMsg = ''; loadNet(); }, 15000);
 };
 
+/* ---------------- accounts: export / import ---------------- */
+const HELP = {
+  export: `<b>Export</b> saves an account and all its characters to one <b>.wowacct</b> file:
+    the account (name, password hash, GM level) plus each character's items, bags, bank,
+    pets, quests, spells and mail.<br><br>The password itself is never in the file.
+    Characters must be logged out, and the world server running.<br><br>
+    Not included: guild membership, friends, instance saves, playerbot settings.`,
+  import: `<b>Import</b> loads a .wowacct file made by Export, on this realm or another.
+    Characters get fresh ids, so nothing on this realm is overwritten unless you choose
+    <i>Overwrite</i>.<br><br>You see what will happen, and choose, before anything changes.
+    Only import files you trust.`,
+  create: `There is no account with this name here, so it is created as it was, with the
+    <b>same password</b> as before.`,
+  same: `An account with this name and the <b>same password</b> already exists here (it is
+    the same account), so the characters are simply added to it.`,
+  new: `Creates a <b>separate account</b> under a name you pick, and puts the characters
+    on it. The existing account is left alone.<br><br>You need to set a password: a
+    password is tied to the account name, so the old one cannot carry over.`,
+  merge: `Adds the characters to the <b>existing</b> account. It keeps its own password,
+    and its own characters stay. An account holds at most 10 characters.`,
+  overwrite: `<b>Replaces</b> the existing account: its characters are deleted and it takes
+    the imported account's password and GM level.<br><br>Before anything is deleted, the
+    existing account is exported to a backup file, which you can import again to undo.`,
+  chars: `Untick characters you do not want to bring over.`,
+  rename: `A character with this name already exists on this realm. Type a new name, or
+    leave it empty and the game asks for a new name when the character next logs in.`,
+};
+const RACES = {1:'Human',2:'Orc',3:'Dwarf',4:'Night Elf',5:'Undead',6:'Tauren',7:'Gnome',
+               8:'Troll',10:'Blood Elf',11:'Draenei'};
+const CLASSES = {1:'Warrior',2:'Paladin',3:'Hunter',4:'Rogue',5:'Priest',6:'Death Knight',
+                 7:'Shaman',8:'Mage',9:'Warlock',11:'Druid'};
+const helpBtn = k => `<button class="help" data-help="${k}" type="button" aria-label="Help">?</button>`;
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('button.help'), pop = $('#helpPop');
+  if (!b) { if (!e.target.closest('#helpPop')) pop.hidden = true; return; }
+  e.preventDefault();
+  if (!pop.hidden && pop.dataset.key === b.dataset.help) { pop.hidden = true; return; }
+  pop.innerHTML = HELP[b.dataset.help] || ''; pop.dataset.key = b.dataset.help; pop.hidden = false;
+  // inside an open <dialog> the popover must live in it, or it sits under the backdrop
+  (b.closest('dialog') || document.body).appendChild(pop);
+  const r = b.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+  pop.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
+  pop.style.top = (r.bottom + 6 + h > innerHeight ? r.top - h - 6 : r.bottom + 6) + 'px';
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#helpPop').hidden = true; });
+
+let xMsg = '', xPlan = null, xBusy = false;
+
+async function loadXfer() {
+  let r;
+  try { r = await fetch('/api/transfer').then(r => r.json()); } catch { return; }
+  const card = $('#xferCard');
+  if (!r.enabled) { card.hidden = true; return; }
+  card.hidden = false;
+  $('#xAccts').innerHTML = (r.accounts || []).map(a =>
+    `<option value="${esc(a.name)}">${esc(a.characters)} characters</option>`).join('');
+  $('#xExport').disabled = $('#xImport').disabled = xBusy || !!r.blocked;
+  const lines = [];
+  if (r.blocked) lines.push(`<span class="warn">${esc(r.blocked)}</span>`);
+  if (xMsg) lines.push(xMsg);
+  if (r.files?.length)
+    lines.push(`Recent exports:<div class="xfiles">${r.files.slice(0, 5).map(f =>
+      `<a href="/api/transfer/file?name=${encodeURIComponent(f.file)}" download>${esc(f.file)}</a>`).join('<br>')}</div>`);
+  if (r.dir) lines.push(`<span class="muted">Saved in ${esc(r.dir)}</span>`);
+  $('#xInfo').innerHTML = lines.join('<br>');
+}
+
+$('#xExport').onclick = async () => {
+  const name = $('#xAcct').value.trim();
+  if (!name) { $('#xAcct').focus(); return; }
+  xBusy = true; xMsg = `<span class="muted">Exporting ${esc(name)}…</span>`; loadXfer();
+  const r = await post('/api/transfer/export', {account: name});
+  xBusy = false;
+  xMsg = r.error ? `<span class="bad">${esc(r.error)}</span>`
+       : `<span class="good">Exported ${esc(r.account)}: ${esc(r.characters.join(', ') || 'no characters')}.</span>
+          <a href="/api/transfer/file?name=${encodeURIComponent(r.file)}" download>Download</a>`;
+  loadXfer();
+};
+
+$('#xImport').onclick = () => { $('#xFile').value = ''; $('#xFile').click(); };
+$('#xFile').onchange = async () => {
+  const f = $('#xFile').files[0];
+  if (!f) return;
+  if (f.size > 20 * 1024 * 1024) { xMsg = '<span class="bad">That file is too big to be an export.</span>'; return loadXfer(); }
+  const data = await new Promise(res => {
+    const rd = new FileReader();
+    rd.onload = () => res(rd.result.split(',')[1] || '');
+    rd.readAsDataURL(f);
+  });
+  xMsg = '<span class="muted">Checking the file…</span>'; loadXfer();
+  const r = await post('/api/transfer/inspect', {data});
+  if (r.error) { xMsg = `<span class="bad">${esc(r.error)}</span>`; return loadXfer(); }
+  xMsg = ''; loadXfer();
+  openImport(r, f.name);
+};
+
+function openImport(p, fname) {
+  xPlan = p;
+  $('#xTitle').textContent = `Import ${p.account}`;
+  const ch = p.characters.map(c => `
+    <div class="xchar">
+      <input type="checkbox" checked data-idx="${c.index}" id="xc${c.index}">
+      <label class="nm" for="xc${c.index}">${esc(c.name)}</label>
+      <span class="lv">${c.level} ${esc(RACES[c.race] || '')} ${esc(CLASSES[c.class] || '')}</span>
+      ${c.name_taken ? `<input type="text" data-rename="${esc(c.name)}" placeholder="name taken: new name" maxlength="12">${helpBtn('rename')}` : ''}
+    </div>`).join('') || '<div class="xnote">This export has no characters, only the account.</div>';
+  let acct;
+  if (!p.exists) acct = `<div class="xopt"><span class="xnote good" style="flex:1;margin:0">A new account ${esc(p.account)} will be created, with its old password.</span>${helpBtn('create')}</div>`;
+  else if (p.same_password) acct = `<div class="xopt"><span class="xnote good" style="flex:1;margin:0">${esc(p.account)} already exists here with the same password: the characters are added to it.</span>${helpBtn('same')}</div>`;
+  else acct = `
+    <div class="xnote warn">An account ${esc(p.account)} already exists here, with a different password
+      (${p.existing.length} characters${p.existing.length ? ': ' + esc(p.existing.join(', ')) : ''}).</div>
+    <div class="xopt"><input type="radio" name="xmode" value="new" id="xmNew" checked>
+      <label for="xmNew">Import under a new account name</label>${helpBtn('new')}</div>
+    <div class="xsub" data-for="new">
+      <input type="text" id="xNewName" placeholder="new account name" maxlength="16" autocomplete="off">
+      <input type="password" id="xPw1" placeholder="password for it" maxlength="16" autocomplete="new-password">
+      <input type="password" id="xPw2" placeholder="password again" maxlength="16" autocomplete="new-password">
+    </div>
+    <div class="xopt"><input type="radio" name="xmode" value="merge" id="xmMerge">
+      <label for="xmMerge">Add the characters to the existing account</label>${helpBtn('merge')}</div>
+    <div class="xopt"><input type="radio" name="xmode" value="overwrite" id="xmOver">
+      <label for="xmOver">Overwrite the existing account</label>${helpBtn('overwrite')}</div>
+    <div class="xsub" data-for="overwrite" hidden>
+      <span class="xnote warn" style="margin:0">Deletes ${esc(p.existing.join(', ') || 'its characters')} (a backup is exported first).</span>
+      <input type="text" id="xConfirm" placeholder="type ${esc(p.account)} to confirm" autocomplete="off">
+    </div>`;
+  $('#xBody').innerHTML = `
+    <div class="xnote">${esc(fname)} · exported ${esc((p.exported_at || '').replace('T', ' '))}${p.source_realm ? ' from ' + esc(p.source_realm) : ''}</div>
+    <fieldset><legend>Account</legend>${acct}</fieldset>
+    <fieldset><legend>Characters ${helpBtn('chars')}</legend>${ch}</fieldset>
+    <div id="xResult"></div>`;
+  $('#xBody').onchange = e => {
+    if (e.target.name === 'xmode')
+      document.querySelectorAll('.xsub').forEach(d => d.hidden = d.dataset.for !== e.target.value);
+  };
+  $('#xGo').hidden = false; $('#xGo').disabled = false; $('#xCancel').textContent = 'Cancel';
+  $('#xDlg').showModal();
+}
+
+$('#xCancel').onclick = () => { $('#helpPop').hidden = true; $('#xDlg').close(); loadXfer(); };
+$('#xGo').onclick = async () => {
+  const p = xPlan, out = $('#xResult');
+  const body = {token: p.token, renames: {},
+                characters: [...document.querySelectorAll('#xBody input[data-idx]')]
+                              .filter(i => i.checked).map(i => +i.dataset.idx)};
+  document.querySelectorAll('#xBody input[data-rename]').forEach(i => {
+    if (i.value.trim()) body.renames[i.dataset.rename] = i.value.trim(); });
+  if (p.exists && !p.same_password) {
+    body.mode = document.querySelector('input[name=xmode]:checked').value;
+    if (body.mode === 'new') {
+      body.new_account = $('#xNewName').value.trim();
+      body.password = $('#xPw1').value;
+      if (body.password !== $('#xPw2').value) { out.innerHTML = '<div class="xnote bad">The two passwords do not match.</div>'; return; }
+    }
+    if (body.mode === 'overwrite') body.confirm = $('#xConfirm').value.trim();
+  } else if (p.exists) body.mode = 'merge';
+  $('#xGo').disabled = true;
+  out.innerHTML = '<div class="xnote">Importing… (a few seconds per character)</div>';
+  const r = await post('/api/transfer/import', body);
+  if (r.error) {
+    $('#xGo').disabled = false;
+    out.innerHTML = `<div class="xnote bad">${esc(r.error)}</div>`;
+    // an expired or used upload cannot be retried from here
+    if (/upload/.test(r.error)) $('#xGo').hidden = true;
+    return;
+  }
+  $('#xGo').hidden = true; $('#xCancel').textContent = 'Close';
+  out.innerHTML = `<div class="xnote good">Done: account ${esc(r.account)}.</div>` +
+    r.loaded.map(c => `<div class="xnote">Imported ${esc(c.from)}${c.name !== c.from ? ' as ' + esc(c.name) : ''}.</div>`).join('') +
+    r.notes.map(n => `<div class="xnote warn">${esc(n)}</div>`).join('') +
+    (r.backup ? `<div class="xnote">The replaced account was saved first as ${esc(r.backup)}.</div>` : '');
+  loadXfer();
+};
+
 /* Poll rates come from the config, so they are set up after the first
    successful response rather than guessed at load time. */
 function startTimers(st) {
@@ -687,6 +926,9 @@ function startTimers(st) {
   setInterval(() => { if ($('#filter').value) loadDb(); },
               Math.max(1, st.db_interval || 15) * 1000);
   loadNet();
+  loadXfer();
+  setInterval(() => { if (!xBusy && !$('#xDlg').open) loadXfer(); },
+              Math.max(5, st.db_interval || 15) * 1000);
   setInterval(() => { if (!netBusy) loadNet(); },
               Math.max(5, st.db_interval || 15) * 1000);
 }

@@ -54,6 +54,10 @@ untested starting points and are clearly labelled as such.
 - **A "This PC only" / "Open to LAN" switch** that changes the address the
   realm list hands out and, with an optional root helper, opens or closes the
   firewall to match. See [Network](#network-this-pc-only-or-open-to-lan).
+- **Account export and import** (CMaNGOS Classic): an account and all its
+  characters to one file, and back onto this realm or another, with a choice
+  of what to do when the account already exists. See
+  [Accounts](#accounts-export-and-import).
 - **Your branding**: title, logo, header banner, favicon and the whole colour
   palette, so two realms never get mistaken for each other.
 - **A terminal mode** for servers you reach over SSH: the same realm in a
@@ -452,6 +456,49 @@ If LAN players still cannot connect while the card says open, look for a
 *block* rule for realmd or mangosd: Windows creates one when its "allow this
 app?" prompt is cancelled, and block rules win over allow rules. The LAN
 subnet on Windows comes from PowerShell (`Get-NetIPAddress`).
+
+## Accounts: export and import
+
+The Accounts card saves an account and its characters to one `.wowacct` file,
+and loads such a file onto this realm or another. Each option has a **?**
+next to it that explains it. Turn it on with a `[transfer]` section; see
+`examples/cmangos-classic.toml`.
+
+- **What is in the file:** the account (name, password hash, GM level, email,
+  join date) and, for each character, the core's own `pdump write` output:
+  items, bags, bank, pets, quests, spells, reputation, mail. The password
+  itself is never in it. Guild membership, friends, instance saves and
+  playerbot settings are not carried over.
+- **Importing** uses `pdump load`, which gives every character, item, pet and
+  mail a new id, so nothing already on the realm is overwritten.
+- **When the account already exists.** With the same password hash it is the
+  same account, and the characters are simply added. With a different one
+  you choose:
+  - **Import under a new name**: a separate account. It needs a new password,
+    because CMaNGOS derives the stored verifier from name *and* password.
+  - **Add to the existing account**: it keeps its own password and characters.
+  - **Overwrite**: its characters are deleted and it takes the imported
+    password and GM level. The panel exports it to a backup file first, and
+    you have to type the account name to confirm.
+- **A character name already taken** can be renamed in the dialog; left empty,
+  the game asks the player for a new name at the next login.
+- Limits: the world server must be running from this panel (pdump is a console
+  command), the characters involved must be logged out, and an account holds
+  at most 10 characters. Bot accounts are never exported.
+
+From a terminal, while the panel runs:
+
+```bash
+./app.py --export ALICE --out ~/alice.wowacct
+./app.py --import ~/alice.wowacct                    # asks on a clash
+./app.py --import ~/alice.wowacct --mode new --as ALICE2
+./app.py --import ~/alice.wowacct --only Brightblade --rename Brightblade=Dawnblade
+```
+
+An import file is checked line by line before the core sees it: only the
+`INSERT`s into character tables and the single version guard a real dump
+contains are accepted, and anything else is refused. Even so, import only
+files you trust.
 
 ## Security
 

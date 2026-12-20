@@ -266,6 +266,28 @@ backup  = true          # write <file>.bak-<timestamp> before saving
 "authserver.conf"  = "${root}/etc/authserver.conf"
 "wowadmin.toml"    = "${config_dir}/wowadmin.toml"
 
+# --- accounts: export and import ---------------------------------------------
+# The Accounts card, and `wowadmin --export NAME` / `--import FILE` (which talk
+# to the panel running for this config). An export is one .wowacct file per
+# account: the account row (password hash, never the password) plus a
+# `pdump write` of each character, so moving characters uses the core's own
+# dump code and every id is renumbered on the way in. Needs the world server
+# running from this panel, and the characters logged out.
+# Tested on CMaNGOS Classic. The SQL is CMaNGOS's realmd schema (account with
+# s/v, realmcharacters); TrinityCore and AzerothCore store accounts differently
+# and are not supported yet. Exports land in the state dir (see [app].log_dir).
+[transfer]
+enabled = false
+# realmd_db      = "classicrealmd"
+# characters_db  = "classiccharacters"
+# realm_id       = 1
+# bot_pattern    = "${bot_pattern}"   # accounts never exported (SQL LIKE)
+# server         = "world"            # whose console gets the pdump commands
+# max_characters = 10                 # the client's limit per account
+# dir            = "~/wow-exports"    # default: <state dir>/transfers
+# Tables a TBC/WotLK core adds to a pdump, which an import must accept, e.g.
+# extra_dump_tables = ["character_declinedname", "character_equipmentsets"]
+
 # --- network ----------------------------------------------------------------
 # The Network card: "This PC only" / "Open to LAN". The servers already listen
 # on every interface; what decides who can log in is the address the realm
