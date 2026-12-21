@@ -185,6 +185,14 @@ sed -e "s|@INSTALL@|$PWD|g" -e "s|@CONFIG@|$PWD/wowadmin.toml|g" \
 update-desktop-database ~/.local/share/applications
 ```
 
+Closing the browser tab does not stop the panel; it keeps running in the
+background, and the launcher then just opens it again. After you update
+wowadmin, the next launch replaces a panel still running the old code (the
+game servers keep running and the new panel picks them up). It leaves the
+old one alone, and opens it instead, while an account export or import is
+running or a server is starting or stopping. Replacing needs psutil for
+panels older than this feature.
+
 ## Terminal mode: tmux over SSH
 
 For a realm on a headless server you reach over SSH, `run-tmux.sh` runs the same

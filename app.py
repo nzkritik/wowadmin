@@ -1154,6 +1154,125 @@ if TR.get("enabled", False):
                                     str(CFG.get("realm", {}).get("name", "")))
 
 
+# --- replacing an out-of-date panel ----------------------------------------
+#
+# Closing the browser tab does not stop the panel, so after an update the
+# launcher used to land on the old process, still serving old code. A launch
+# now replaces a panel whose code differs from its own (the game servers do
+# not belong to the panel and keep running), unless that panel is busy.
+
+def code_fingerprint() -> str:
+    """Hash of the code this process serves, taken once at startup."""
+    import hashlib
+    h = hashlib.sha256()
+    files = sorted(BASE.glob("*.py")) + sorted(
+        f for f in (BASE / "static").rglob("*") if f.is_file())
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        files.append(Path(sys.executable))
+    for f in files:
+        try:
+            h.update(f.name.encode() + b"\0" + f.read_bytes())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
+CODE_ID = code_fingerprint()
+
+
+def panel_busy() -> str:
+    """Why this panel should not be replaced right now, or ''."""
+    if TRANSFER is not None and TRANSFER.lock.locked():
+        return "an account export or import is running"
+    moving = [SERVERS[n].display for n in ORDER
+              if SERVERS[n].state in ("starting", "stopping")]
+    if moving:
+        return f"{', '.join(moving)} is starting or stopping"
+    return ""
+
+
+def _panel_pid_on_port(port: int) -> int | None:
+    """The pid listening on PORT, for panels too old to report it."""
+    if psutil is None:
+        return None
+    try:
+        for c in psutil.net_connections(kind="tcp"):
+            if (c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port
+                    and c.pid):
+                return c.pid
+    except (psutil.AccessDenied, OSError):
+        pass
+    return None
+
+
+def _is_wowadmin(pid: int) -> bool:
+    """Only ever signal a process that is visibly this program."""
+    if psutil is None:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        if proc.username() != psutil.Process().username():
+            return False
+        argv = proc.cmdline()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return False
+    if "--hold" in argv:
+        return False
+    mine = {os.path.realpath(BASE / "app.py"), os.path.realpath(sys.executable)}
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        return bool(argv) and os.path.realpath(argv[0]) in mine
+    return any(os.path.isabs(a) and os.path.realpath(a) in mine
+               or a == "app.py" and _cwd_is_base(proc) for a in argv[1:2])
+
+
+def _cwd_is_base(proc) -> bool:
+    try:
+        return os.path.realpath(proc.cwd()) == os.path.realpath(BASE)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return False
+
+
+def replace_old_panel(url: str, port: int) -> tuple[bool, str]:
+    """Stop the panel on URL if it runs other code and is idle.
+
+    Returns (replaced, message). Not replaced means: open the running one."""
+    info = None
+    try:
+        with urllib.request.urlopen(f"{url}/api/version", timeout=3) as resp:
+            got = json.load(resp)
+            if isinstance(got, dict) and got.get("app") == "wowadmin":
+                info = got
+    except Exception:                                      # noqa: BLE001
+        pass                    # a panel from before /api/version existed
+    if info is not None:
+        if info.get("code") == CODE_ID:
+            return False, "already running this version"
+        if info.get("busy"):
+            return False, (f"it runs other code but {info['busy']}; "
+                           f"reopen the panel once that is done")
+        pid = info.get("pid")
+    else:
+        pid = _panel_pid_on_port(port)
+    if not isinstance(pid, int) or pid == os.getpid():
+        return False, "it runs other code, but its process could not be found"
+    if not _is_wowadmin(pid):
+        return False, (f"it runs other code, but pid {pid} is not confirmed "
+                       f"as this install's panel" + (" (needs psutil)" if psutil is None else ""))
+    try:
+        os.kill(pid, signal.SIGTERM)    # no handler: exits, servers keep running
+    except OSError as exc:
+        return False, f"could not stop pid {pid}: {exc}"
+    for _ in range(50):
+        try:
+            gone = psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            gone = True
+        if gone:
+            return True, f"stopped the out-of-date panel (pid {pid})"
+        time.sleep(0.1)
+    return False, f"pid {pid} did not exit"
+
+
 # --- branding --------------------------------------------------------------
 
 BRAND = CFG.get("branding", {})
@@ -1329,6 +1448,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, target.read_bytes(),
                               MIME.get(target.suffix.lower(),
                                        "application/octet-stream"))
+
+        if path == "/api/version":
+            return self._json({"app": "wowadmin", "pid": os.getpid(),
+                               "code": CODE_ID, "busy": panel_busy()})
 
         if path == "/api/state":
             filters = list(visible_filters())
@@ -1682,12 +1805,15 @@ def main() -> int:
               f"under [app].", file=sys.stderr)
         return 2
 
+    httpd, err = None, None
     try:
         httpd = ThreadingHTTPServer((host, port), Handler)
     except OSError as exc:
+        err = exc
         # Almost always another panel already on this port. If it is one of
         # ours, a desktop launch should land on it rather than fail with an
-        # error nobody sees (Terminal=false).
+        # error nobody sees (Terminal=false) -- or replace it, if it is still
+        # serving code older than this.
         url = f"http://{host}:{port}"
         try:
             with urllib.request.urlopen(f"{url}/api/state", timeout=3) as resp:
@@ -1695,11 +1821,25 @@ def main() -> int:
         except Exception:                                  # noqa: BLE001
             ours = False
         if ours:
-            print(f"wowadmin is already running on {url}")
-            if not OPTS.no_browser:
-                open_panel(url)
-            return 0
-        print(f"cannot listen on {host}:{port}: {exc}\n"
+            replaced, why = replace_old_panel(url, port)
+            print(f"wowadmin is already running on {url}: {why}")
+            if replaced:
+                for _ in range(50):
+                    try:
+                        httpd = ThreadingHTTPServer((host, port), Handler)
+                        break
+                    except OSError as again:
+                        err = again
+                        time.sleep(0.1)
+            if httpd is None and replaced:
+                print(f"cannot listen on {host}:{port}: {err}", file=sys.stderr)
+                return 2
+            if httpd is None:
+                if not OPTS.no_browser:
+                    open_panel(url)
+                return 0
+    if httpd is None:
+        print(f"cannot listen on {host}:{port}: {err}\n"
               f"Another wowadmin (or something else) may already be there. "
               f"Change [app].port, or stop the other one.", file=sys.stderr)
         return 2
